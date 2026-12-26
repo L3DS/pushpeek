@@ -365,6 +365,175 @@ def has_location(data):
     return False
 
 
+def is_video(path, prefix):
+    """Recognize renamed movies too. HEIF and AVIF photos also start with ftyp."""
+    if path.lower().endswith((".mp4", ".mov", ".m4v", ".qt", ".3gp", ".3g2")):
+        return True
+    if prefix[4:8] in (b"moov", b"mdat"):
+        return prefix[:1] == b"\0"
+    brand = prefix[16:20] if prefix[:4] == b"\0\0\0\1" else prefix[8:12]
+    return prefix[4:8] == b"ftyp" and brand in (
+        b"qt  ", b"isom", b"iso2", b"iso3", b"iso4", b"iso5", b"iso6", b"mp41", b"mp42",
+        b"avc1", b"M4V ", b"3gp4", b"3gp5", b"3gp6", b"MSNV", b"dash")
+
+
+def video_tag(key, data, words, form=1):
+    """Only inspect metadata values. Movie frames can contain any sequence of bytes."""
+    key = key.lower().removeprefix(b"com.apple.quicktime.")
+    location = False
+    if key == b"loci":
+        # 3GPP name, role, then longitude, latitude and altitude in fixed point.
+        name, sep, rest = data[6:].partition(b"\0")
+        if not sep or len(rest) < 13:
+            raise ValueError
+        location = any(rest[1:9])
+        # A place name and optional notes can remain after the coordinates are removed.
+        data = name + b"\n" + rest[13:].partition(b"\0")[2]
+    if form == 2:
+        text = data.decode("utf-16" if data.startswith((b"\xfe\xff", b"\xff\xfe")) else "utf-16-be")
+    else:
+        text = data.decode("utf-8", "replace")
+    text = text.strip("\0 \r\n\t")
+    if key in (b"\xa9xyz", b"location.iso6709", b"location"):
+        # ISO 6709 has two signed coordinates and an optional altitude. Ignore wiped pairs.
+        pair = re.search(r"[+-]\d{1,6}(?:\.\d+)?[+-]\d{1,7}(?:\.\d+)?", text)
+        if pair:
+            location = re.search("[1-9]", pair.group())
+        elif text:
+            key = b"location.name"
+    if key in (b"xmp_", b"xml "):
+        location = has_location(data)
+    if location:
+        yield STOP, "video-location", 0, "video contains a GPS location"
+    if not text:
+        return
+    if key in (b"\xa9art", b"\xa9aut", b"\xa9cmt", b"\xa9des", b"\xa9nam", b"\xa9cpy", b"\xa9wrt",
+               b"\xa9mak", b"\xa9mod", b"\xa9dir", b"\xa9ope", b"\xa9hst", b"\xa9src", b"\xa9inf",
+               b"aart", b"auth", b"perf", b"cprt", b"desc", b"titl", b"name", b"apid",
+               b"artist", b"author", b"creator", b"owner", b"copyright", b"comment", b"description",
+               b"title", b"displayname", b"make", b"model", b"serialnumber", b"location.name", b"loci",
+               b"director", b"producer", b"publisher", b"keywords", b"information"):
+        yield LOOK, "video-metadata", 0, "video tags may identify a person, place or device"
+    for level, rule, _, reason in check_text(text, words):
+        yield level, rule, 0, "video tag: " + reason
+
+
+def check_video(stream, size, words):
+    """Walk QuickTime and MP4 boxes in one pass, even when moov follows a large mdat."""
+    at, boxes_left, bytes_left = 0, 50000, 2 * 1024 * 1024
+
+    def read(count, discard=False):
+        nonlocal at
+        data = bytearray()
+        while count:
+            chunk = stream.read(min(65536, count))
+            if not chunk:
+                raise ValueError
+            at += len(chunk)
+            count -= len(chunk)
+            if not discard:
+                data.extend(chunk)
+        return bytes(data)
+
+    def value(end):
+        nonlocal bytes_left
+        bytes_left -= end - at
+        if bytes_left < 0:
+            raise ValueError
+        return read(end - at)
+
+    def boxes(end, meta=False):
+        nonlocal boxes_left
+        # MP4 meta starts with version and flags. QuickTime starts with the first child size.
+        if meta and end - at < 4:
+            raise ValueError
+        first = read(4) if meta else b""
+        if first == b"\0" * 4:
+            first = b""
+        while first or at < end:
+            start = at - len(first)
+            boxes_left -= 1
+            if boxes_left < 0 or end - start < 8:
+                raise ValueError
+            length = int.from_bytes(first or read(4), "big")
+            first = b""
+            kind = read(4)
+            if length == 1:
+                if end - at < 8:
+                    raise ValueError
+                length = int.from_bytes(read(8), "big")
+            elif length == 0:
+                length = end - start
+            stop = start + length
+            if not at <= stop <= end:
+                raise ValueError
+            yield kind, stop
+            if at < stop:
+                read(stop - at, discard=True)
+
+    def walk(end, depth=0, meta=False):
+        if depth > 12:
+            raise ValueError
+        keys = []
+        for kind, stop in boxes(end, meta):
+            if kind in (b"moov", b"trak", b"udta", b"meta", b"mdia"):
+                yield from walk(stop, depth + 1, kind == b"meta")
+            elif kind == b"keys":
+                if stop - at < 8:
+                    raise ValueError
+                count = int.from_bytes(read(8)[4:], "big")
+                if count > 4096:
+                    raise ValueError
+                for _, key_end in boxes(stop):
+                    if len(keys) >= count or not 0 < key_end - at <= 4096:
+                        raise ValueError
+                    keys.append(value(key_end))
+                if len(keys) != count:
+                    raise ValueError
+            elif kind == b"ilst":
+                # iTunes uses four-letter names. QuickTime uses one-based indices into keys.
+                for key, item_end in boxes(stop):
+                    if key[:1] == b"\0":
+                        index = int.from_bytes(key, "big")
+                        if not 1 <= index <= len(keys):
+                            raise ValueError
+                        key = keys[index - 1]
+                    for tag, tag_end in boxes(item_end):
+                        if tag == b"data":
+                            if tag_end - at < 8:
+                                raise ValueError
+                            form = int.from_bytes(read(8)[:4], "big")
+                            if form in (0, 1, 2) and key != b"covr":
+                                yield from video_tag(key, value(tag_end), words, form)
+            elif kind.startswith(b"\xa9") or kind in (b"name", b"loci", b"XMP_", b"xml ", b"auth",
+                                                     b"perf", b"cprt", b"desc", b"titl"):
+                data = value(stop)
+                # Older QuickTime strings have a two-byte length and a language code.
+                if kind.startswith(b"\xa9") and len(data) >= 4 and int.from_bytes(data[:2], "big") == len(data) - 4:
+                    data = data[4:]
+                elif kind in (b"auth", b"perf", b"cprt", b"desc", b"titl") and data.startswith(bytes(4)):
+                    data = data[6:]
+                yield from video_tag(kind, data, words)
+            elif kind == b"uuid":
+                if stop - at < 16:
+                    raise ValueError
+                if read(16) == bytes.fromhex("be7acfcb97a942e89c71999491e3afac"):
+                    yield from video_tag(b"XMP_", value(stop), words)
+            elif kind == b"cmov":
+                raise ValueError  # compressed movie header
+
+    try:
+        if size < 8:
+            raise ValueError
+        seen = set()
+        for finding in walk(size):
+            if finding not in seen:
+                seen.add(finding)
+                yield finding
+    except ValueError:
+        yield LOOK, "unchecked", 0, "could not check all video tags, malformed or too complex"
+
+
 def unpack_png_text(data):
     """PNG files can hold compressed text."""
     found, at = [], 8
