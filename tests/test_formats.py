@@ -93,3 +93,22 @@ class ObjectBoundary(unittest.TestCase):
     def test_short_object_is_an_error(self):
         with self.assertRaises(pushpeek.Problem):
             pushpeek.BlobStream(io.BytesIO(b"short"), 20)
+
+class SharedLimits(unittest.TestCase):
+    def test_compressed_picture_and_pdf_spend_archive_budget(self):
+        payload = zlib.compress(b"x" * 1024)
+        body = b"note\0\0" + payload
+        png = b"\x89PNG\r\n\x1a\n" + len(body).to_bytes(4, "big") + b"zTXt" + body + bytes(4)
+        pdf = b"%PDF-1.4\n<</Filter/FlateDecode>>\nstream\n" + payload + b"\nendstream\n%%EOF"
+        for name, data in (("pic.png", png), ("note.pdf", pdf)):
+            budget = {"bytes": 64}
+            findings = list(pushpeek.check_payload("100644", name, data, None, budget))
+            self.assertIn("unchecked", [item[1] for item in findings])
+            self.assertEqual(budget["bytes"], 0)
+
+    def test_encrypted_member_name_still_checked(self):
+        package = bytearray(archive({".env": "hidden"}))
+        package[6] |= 1
+        package[package.index(b"PK\x01\x02") + 8] |= 1
+        rules = {row[1] for row in pushpeek.check_archive(bytes(package), None)}
+        self.assertTrue({"private-file", "unchecked"} <= rules)

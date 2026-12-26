@@ -512,6 +512,7 @@ def check_archive(data, words, budget=None):
                 continue
             if info.file_size > budget["bytes"] or info.file_size > BIG:
                 yield from check_name(path, words, "file name")
+                yield from file_kind(path, b"")
                 if info.file_size > BIG:
                     yield STOP, "big-file", 0, "archive contains a large file, not searched"
                 yield limited
@@ -523,6 +524,7 @@ def check_archive(data, words, budget=None):
                 raw = zip_member(data, info, min(end, boundary))
             except (ValueError, zlib.error, struct.error):
                 yield from check_name(path, words, "file name")
+                yield from file_kind(path, b"")
                 yield damaged
                 continue
             if path.endswith("/") and not raw:
@@ -546,7 +548,7 @@ def is_photo(data):
             or data[:4] == b"RIFF" and data[8:12] == b"WEBP" or data[:4] in (b"II*\0", b"MM\0*"))
 
 
-def has_location(data):
+def has_location(data, budget=None):
     """True when a photo carries GPS coordinates.
 
     JPEG, HEIC, PNG, WebP and TIFF wrap the same EXIF block in different ways, so look for the
@@ -554,15 +556,15 @@ def has_location(data):
     """
     for mark, order in ((b"II*\0", "little"), (b"MM\0*", "big")):
         start = data.find(mark)
-        budget = [200000]  # rows to read, so that a crafted file cannot keep us here for hours
-        while start >= 0 and budget[0] > 0:
-            if exif_location(data, start, order, budget):
+        rows = [200000]  # rows to read, so that a crafted file cannot keep us here for hours
+        while start >= 0 and rows[0] > 0:
+            if exif_location(data, start, order, rows):
                 return True
             start = data.find(mark, start + 1)
     # Some editors store the location as XMP text instead. All zeros means it was wiped.
-    for text in (data, unpack_png_text(data)):
-        for value in re.findall(rb"\bGPSL(?:at|ong)itude\s{0,9}(?:=\s{0,9}[\"']|>)([^\"'<]{0,60})", text):
-            if re.search(rb"[1-9]", value):
+    for text in unpack_png_text(data, budget):
+        for match in re.finditer(rb"\bGPSL(?:at|ong)itude\s{0,9}(?:=\s{0,9}[\"']|>)([^\"'<]{0,60})", text):
+            if re.search(rb"[1-9]", match[1]):
                 return True
     return False
 
@@ -736,9 +738,10 @@ def check_video(stream, size, words):
         yield LOOK, "unchecked", 0, "could not check all video tags, malformed or too complex"
 
 
-def unpack_png_text(data):
-    """PNG files can hold compressed text."""
-    found, at = [], 8
+def unpack_png_text(data, budget=None):
+    """Scan one compressed chunk at a time, even in a ZIP full of pictures."""
+    yield data
+    at = 8
     while data[:4] == b"\x89PNG" and at + 8 <= len(data):
         size, kind = int.from_bytes(data[at:at + 4], "big"), data[at + 4:at + 8]
         if kind in (b"iTXt", b"zTXt"):
@@ -749,12 +752,23 @@ def unpack_png_text(data):
                 packed, rest = True, rest[1:]
             if packed:
                 try:
-                    text = zlib.decompressobj().decompress(rest, 1 << 20)
-                    found.extend([text] if b"GPSL" in text else [])
+                    limit = min(1 << 20, budget["bytes"]) if budget is not None else 1 << 20
+                    if not limit:
+                        budget["partial"] = True
+                        return
+                    decoder = zlib.decompressobj()
+                    text = decoder.decompress(rest, limit)
+                    if budget is not None:
+                        budget["bytes"] -= len(text)
+                        if not decoder.eof:
+                            budget["partial"] = True
+                    if b"GPSL" in text:
+                        yield text
                 except zlib.error:
-                    pass
+                    if budget is not None:
+                        budget["bytes"] -= limit
+                        budget["partial"] = True
         at += 12 + size
-    return b"\n".join(found)
 
 
 def exif_location(data, start, order, budget):
@@ -1152,8 +1166,10 @@ def check_payload(mode, path, data, words, budget=None, big_ok=False, named=Fals
         yield from check_pdf(data, words, budget)
     if is_video(path, data):
         yield from check_video(io.BytesIO(data), len(data), words)
-    if is_photo(data) and has_location(data):
+    if is_photo(data) and has_location(data, budget):
         yield STOP, "photo-location", 0, "photo contains the GPS location where it was taken"
+    if budget is not None and budget.pop("partial", False):
+        yield LOOK, "unchecked", 0, "could not look inside all photo metadata in this archive"
     for text in decode(data):
         yield from check_text(text, words)
 
