@@ -8,6 +8,8 @@
 - Read common PDF text, compressed streams and author details. Flag unreadable files, encrypted content and scans without readable text.
 - Stream MP4 and MOV tags, including locations after large media blocks.
 - Recognize international phone numbers and reduce false alarms on asset names, Git addresses, version numbers and explicit password placeholders.
+- Fixed cases found in independent testing. ZIP comments, indented Office text, adjacent PDF strings, escaped author names, UTF-16 video tags and addresses in line comments are now checked. A damaged directory or a video with only a header gets a warning.
+- Mask addresses in file names even when they look like assets. Fall back to readable text when a commit gives a broken encoding.
 - Run `pushpeek --install-hook` again with your usual flags to update an installed hook.
 - Added `./check`, which runs what CI runs, and rules for coding agents in `AGENTS.md`.
 

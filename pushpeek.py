@@ -73,7 +73,7 @@ SECRETS = [
     ("password in a link", "://", re.compile(
         r"\b[a-z][a-z0-9+.-]{0,20}://([^\s:/@'\"<>]{0,100}):([^\s/@'\"<>]{3,200})@", re.I), fake_password),
 ]
-EMAIL = re.compile(r"(?<!//)(?<![\w.+-])[\w.+-]{1,64}@(?:[\w-]{1,63}\.){1,8}[a-z]{2,24}\b", re.I)
+EMAIL = re.compile(r"(?<!://)(?<![\w.+-])[\w.+-]{1,64}@(?:[\w-]{1,63}\.){1,8}[a-z]{2,24}\b", re.I)
 FAKE_EMAIL = re.compile(r"@(?:[\w-]+\.)*example\.\w+$|\.(?:invalid|test|example|localhost)$|no-?reply|^git@"
                         r"|@[1-9]\d?x\.(?:bmp|tiff?|ico)$|@\d+\.\d+\.\d+\.(?:tgz|tar\.gz|(?:min\.)?[cm]?js\.map)$"
                         r"|\.(?:png|jpe?g|gif|webp|avif|svg|[cm]?js|css|html|json)$", re.I)
@@ -317,7 +317,7 @@ def open_note(raw):
     for name in (encoding.group(1).decode("latin-1") if encoding else "utf-8", "utf-8", "latin-1"):
         try:
             text = raw.decode(name)
-        except (LookupError, UnicodeDecodeError):
+        except (LookupError, ValueError):
             continue
         if text.startswith(("tree ", "object ")):
             break
@@ -445,18 +445,21 @@ def office_text(data):
 
     text = StringIO()
     depth = 0
+    in_text = False
 
     def reject(*args):
         raise ValueError
 
     def start(tag, attributes):
-        nonlocal depth
+        nonlocal depth, in_text
+        in_text = tag.rpartition(":")[-1] in ("t", "v", "instrText")
         depth += 1
         if depth > 128:
             raise ValueError
 
     def separate(tag):
-        nonlocal depth
+        nonlocal depth, in_text
+        in_text = False
         depth -= 1
         if tag.rpartition(":")[-1] in ("p", "br", "tab", "si", "c", "row"):
             text.write("\n")
@@ -464,7 +467,8 @@ def office_text(data):
     parser = expat.ParserCreate()
     parser.StartDoctypeDeclHandler = reject
     parser.StartElementHandler = start
-    parser.CharacterDataHandler = text.write
+    # Drop layout whitespace between runs. Keep spaces in actual text nodes.
+    parser.CharacterDataHandler = lambda part: text.write(part) if in_text or part.strip() else None
     parser.EndElementHandler = separate
     try:
         parser.Parse(data, True)
@@ -495,10 +499,20 @@ def check_archive(data, words, budget=None):
             with zipfile.ZipFile(io.BytesIO(data)) as archive:
                 entries = sorted(archive.infolist(), key=lambda item: item.header_offset)
                 end = archive.start_dir
+                comment = archive.comment
     except (zipfile.BadZipFile, OSError, ValueError, NotImplementedError, OverflowError, struct.error, UserWarning):
         yield damaged
         return
 
+    # A ZIP reader can accept an empty or truncated directory despite leftover
+    # local entries. Report the inconsistency and still scan what is readable.
+    footer = len(data) - len(comment) - 22
+    if (footer < 0 or data[footer:footer + 4] != b"PK\x05\x06"
+            or int.from_bytes(data[footer + 10:footer + 12], "little") != len(entries)
+            or (not entries and end != 0) or (entries and entries[0].header_offset != 0)):
+        yield damaged
+    for text in decode(comment):
+        yield from check_text(text, words)
     budget["depth"] += 1
     try:
         for index, info in enumerate(entries):
@@ -506,6 +520,8 @@ def check_archive(data, words, budget=None):
                 yield limited
                 return
             budget["members"] -= 1
+            for text in decode(info.comment):
+                yield from check_text(text, words)
             path = info.filename.replace("\\", "/")
             if not path or "\0" in info.orig_filename:
                 yield damaged
@@ -593,7 +609,7 @@ def video_tag(key, data, words, form=1):
         location = any(rest[1:9])
         # A place name and optional notes can remain after the coordinates are removed.
         data = name + b"\n" + rest[13:].partition(b"\0")[2]
-    if form == 2:
+    if form == 2 or data.startswith((b"\xfe\xff", b"\xff\xfe")):
         text = data.decode("utf-16" if data.startswith((b"\xfe\xff", b"\xff\xfe")) else "utf-16-be")
     else:
         text = data.decode("utf-8", "replace")
@@ -675,11 +691,16 @@ def check_video(stream, size, words):
             if at < stop:
                 read(stop - at, discard=True)
 
+    found_movie = False
+
     def walk(end, depth=0, meta=False):
+        nonlocal found_movie
         if depth > 12:
             raise ValueError
         keys = []
         for kind, stop in boxes(end, meta):
+            if kind == b"moov":
+                found_movie = True
             if kind in (b"moov", b"trak", b"udta", b"meta", b"mdia"):
                 yield from walk(stop, depth + 1, kind == b"meta")
             elif kind == b"keys":
@@ -734,6 +755,8 @@ def check_video(stream, size, words):
             if finding not in seen:
                 seen.add(finding)
                 yield finding
+        if not found_movie:
+            raise ValueError
     except ValueError:
         yield LOOK, "unchecked", 0, "could not check all video tags, malformed or too complex"
 
@@ -881,10 +904,12 @@ def check_pdf(data, words, budget=None):
     def read(buf, inside=False):
         nonlocal readable, author, partial, remaining, tokens, streams
         pos = header = 0
-        previous, parts = b"", []
+        previous, parts, runs = b"", [], []
         while True:
             match = PDF_TOKEN.search(buf, pos)
             if not match:
+                if len(runs) > 1:
+                    texts.append("".join(runs))
                 return
             tokens -= 1
             if tokens < 0:
@@ -892,6 +917,13 @@ def check_pdf(data, words, budget=None):
             token, pos = match[0], match.end()
             if token.startswith(b"%"):
                 continue
+            if token.startswith(b"/") and b"#" in token:
+                token = re.sub(rb"#([0-9A-Fa-f]{2})", lambda m: bytes([int(m[1], 16)]), token)
+            if token in (b"BT", b"ET", b"Td", b"TD", b"T*", b"Tm", b"'", b'"'):
+                # Keep the individual strings too, so joining doesn't erase boundaries.
+                if len(runs) > 1:
+                    texts.append("".join(runs))
+                runs.clear()
             if token == b"/Encrypt":
                 partial = True
                 return
@@ -941,6 +973,7 @@ def check_pdf(data, words, budget=None):
             elif token in (b"Tj", b"TJ", b"'", b'"') and inside:
                 # TJ arrays can split even a single word at kerning adjustments.
                 text = "".join(parts)
+                runs.append(text)
                 if text.strip():
                     texts.append(text)
                     readable = True
@@ -1190,7 +1223,7 @@ def file_kind(path, data, mode="100644"):
 
 def mask(email):
     name, at, host = email.partition("@")
-    return email if not at or FAKE_EMAIL.search(email) else name[:1] + "***@" + host
+    return email if not at else name[:1] + "***@" + host
 
 
 def show(text, words):
