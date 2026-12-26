@@ -63,14 +63,25 @@ The exit code is 0 when nothing needs stopping, 1 for a stop, and 2 if the check
 | **STOP** | Files that usually hold private things, by name: `.env` files, private keys, keychains, databases, mailboxes, contact cards | `private-file` |
 | **STOP** | Private keys, common API keys and tokens, and passwords inside links | `secret` |
 | **STOP** | Photos that contain a GPS location: JPEG, HEIC, PNG, WebP and TIFF | `photo-location` |
+| **STOP** | GPS locations in MP4 and MOV tags | `video-location` |
 | **STOP** | Your own private words, such as a client name | `private-word` |
 | **STOP** | Files over 5 MB | `big-file` |
 | **LOOK** | Spreadsheets, documents, PDFs, SQL exports | `data-file` |
-| **LOOK** | Email addresses, North American phone numbers | `email`, `phone` |
+| **LOOK** | Email addresses, North American and international phone numbers | `email`, `phone` |
+| **LOOK** | PDF author names and personal video tags | `pdf-author`, `video-metadata` |
+| **LOOK** | Archives, PDFs or video tags it could not fully read | `unchecked` |
 | **LOOK** | Paths that contain your user name, such as a home folder | `home-path` |
 | **LOOK** | Links to files outside the repository | `outside-link` |
 
 It searches commit and tag messages, file names, and branch and tag names too. It also lists the names and emails attached to the commits, with the emails partly hidden, because Git publishes those as well.
+
+### Inside files
+
+- **ZIP and Office** — pushpeek checks the names and contents of files inside archives, including documents, slides, sheets and embedded pictures. It reads common Office XML text across formatting changes. It never writes the contents to disk. The report points to the outer file so that a private member name stays hidden. Allow rules also use that outer path.
+- **PDF** — it checks common text strings in plain and Flate-compressed streams and document details such as the author. An author name gets a LOOK even when it matches no other rule.
+- **MP4 and MOV** — it reads video tags in chunks, including tags after the footage. A location gets a STOP. Tags that might identify someone or their device get a LOOK. Videos over 5 MiB still get a big-file STOP even when their tags are checked.
+
+A LOOK marked `unchecked` means pushpeek could not finish reading the file. Open it yourself before you push. Use `--strict` to stop on these warnings and other LOOK items.
 
 ### Add your own private words
 
@@ -130,15 +141,32 @@ printf '%s\n' "$refs" | git lfs pre-push "$@"
 
 - A clean result is not proof. It finds common patterns, not every secret. An unusual password in a normal file will get past it, and so will AWS secret keys, older OpenAI keys and Slack webhook links.
 - Passwords in links are missed if they are under three characters, contain a `/`, or look like a placeholder such as `password` or `changeme`.
-- Phone numbers need some punctuation or a `+1`. Ten digits in a row look too much like an ID.
-- It does not read inside zip files, PDFs, Office documents or other binary files. It lists documents so you can open them.
-- Photo locations are not checked in videos, in BigTIFF files, in some older PNG layouts, or in photos that a PDF or zip file contains.
+- North American numbers need punctuation or a `+1`. For other countries, pushpeek looks for a leading `+` and 9 to 15 digits. Local numbers without a country code, unusual spacing and some numbers that look like IP addresses can slip through. Addresses that resemble asset names or Git remotes may be skipped.
+- ZIP checks stop at three layers, 512 entries, 5 MiB per member or 16 MiB expanded in total. Encrypted, broken, oversized or unsupported archives get a warning. It reads stored or Deflate-compressed members. Comments and member names are checked, but it cannot interpret older binary Office files, macros or every way of splitting a word across cells. Corrupt archives may hide entries that are missing from the directory.
+- PDFs can hide text in pictures, special fonts and unusual encodings. There is no optical character recognition. Scans without readable text, encrypted PDFs and streams it cannot read get a warning. Even when it finds text, pushpeek cannot tell whether it found every page, attachment or author. Words placed one letter at a time with separate drawing commands can be missed. It reads up to 4 MiB of decoded stream data per PDF.
+- Video checks miss faces, signs, speech, text shown on screen, timed GPS tracks and some camera makers' own tags. They read up to 2 MiB of tag values. Photo checks can miss BigTIFF, older PNG layouts and photos inside PDFs.
 - It checks commits. It does not check uncommitted files, issues, pull requests or wikis.
 - It asks the remote which commits it already has, so it needs the same access as a push. If someone else pushed first, it downloads their new commits to a temporary folder to compare, then deletes them. If the remote does not answer within 15 seconds, the hook checks everything, so it can stop on old history that was already sent, and a plain `pushpeek` uses what your computer last saw and tells you so.
 - In a plain bare clone (`git clone --bare`), it can stop on old history that was already sent if someone else pushed first. Push from a normal clone instead.
 - `--all` can only read what this copy has. A clone of a single branch does not have the others.
 - A plain `pushpeek` checks the current branch. If you push several branches at once, use the hook or `--all`.
 - On Windows it has only been run by the automated tests, which also cover macOS and Linux. It has not been tested with the real `git lfs`, or with remotes that ask for a password or passphrase during the check.
+
+## Testing the text checks
+
+Run `python3 -B -m tests.test_accuracy` in the source checkout. The examples in [the test set](tests/test_accuracy.py) are made up. They cover common lookalikes such as software versions and asset names. They are too small to predict the rate of false alarms in your project.
+
+| Examples flagged | 0.1.1 | 0.2.0 |
+| --- | ---: | ---: |
+| Harmless text | 12 of 35 | 0 of 35 |
+| Private examples the previous version caught | 25 of 25 | 25 of 25 |
+| International phone numbers | 0 of 15 | 15 of 15 |
+
+## Updating or rolling back
+
+If you installed the hook, run `pushpeek --install-hook` again after updating. Include your previous flags. Each repository keeps its own copy.
+
+To return to the previous release in a source checkout, run `git switch --detach v0.1.1` and use `python3 pushpeek.py`. Reinstall the hook from that copy if needed. Run `git switch main` to return.
 
 ## Other good tools
 

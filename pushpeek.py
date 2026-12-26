@@ -10,6 +10,7 @@ Exit codes: 0 nothing to stop, 1 stop, 2 the check could not run.
 """
 import argparse
 import fnmatch
+import io
 import os
 import posixpath
 import re
@@ -21,7 +22,7 @@ import unicodedata
 import zlib
 from pathlib import Path
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 
 BIG = 5 * 1024 * 1024
 STOP, LOOK = "STOP", "LOOK"
@@ -43,6 +44,8 @@ def fake_key(match):
 
 def fake_password(match):
     user, password = match.group(1).lower(), match.group(2)
+    if password in {"__PASSWORD__", "[REDACTED]", "YOUR_PASSWORD_HERE"}:
+        return True
     return (password.lower() == user or re.search(
         r"^(your[-_]?)?(password|passwd|pass|pwd)$|^(changeme|example)$|[$#%{]\{|[$%]\(|^[{<*]|^\.\.\."
         r"|^\$\w*(pass|pwd|secret|token)\w*$|^\$[a-z_]{0,12}pw$", password, re.I) is not None
@@ -70,21 +73,43 @@ SECRETS = [
     ("password in a link", "://", re.compile(
         r"\b[a-z][a-z0-9+.-]{0,20}://([^\s:/@'\"<>]{0,100}):([^\s/@'\"<>]{3,200})@", re.I), fake_password),
 ]
-EMAIL = re.compile(r"(?<!//)(?<![\w.+-])[\w.+-]{1,64}@(?:[\w-]{1,63}\.){1,8}[a-z]{2,24}\b", re.I)
+EMAIL = re.compile(r"(?<!://)(?<![\w.+-])[\w.+-]{1,64}@(?:[\w-]{1,63}\.){1,8}[a-z]{2,24}\b", re.I)
 FAKE_EMAIL = re.compile(r"@(?:[\w-]+\.)*example\.\w+$|\.(?:invalid|test|example|localhost)$|no-?reply|^git@"
+                        r"|@[1-9]\d?x\.(?:bmp|tiff?|ico)$|@\d+\.\d+\.\d+\.(?:tgz|tar\.gz|(?:min\.)?[cm]?js\.map)$"
                         r"|\.(?:png|jpe?g|gif|webp|avif|svg|[cm]?js|css|html|json)$", re.I)
+GIT_PATH = re.compile(r":[\w.-]+(?:/[\w.-]+)+\.git(?=$|[\s'\"),])")
+# Keep the North American exchange checks. Elsewhere require a literal plus and
+# 9 to 15 digits. Spaces may be nonbreaking, but must never span lines.
 PHONE = re.compile(r"(?<![^\W_])(?<!\d[.-])(?<![.+])"
                    r"(?:(?:1[ .-]?)?\([2-9]\d\d\)[ .-]?[2-9]\d\d[ .-]?\d{4}|(?:1[ .-])?[2-9]\d\d[ .-][2-9]\d\d[ .-]\d{4}"
-                   r"|\+1[ .-]?\(?[2-9]\d\d\)?[ .-]?[2-9]\d\d[ .-]?\d{4})(?![^\W_])(?!-\w)")
+                   r"|\+1[ .-]?\(?[2-9]\d\d\)?[ .-]?[2-9]\d\d[ .-]?\d{4}"
+                   r"|\+[2-9](?:\)?[ .\u00a0\u202f-]?\(?[0-9]){8,14}(?![.-]\d))(?![^\W_])(?!-\w)")
 HOME = re.compile(r"(?:/Users/|/home/|\b[A-Za-z]:[\\/]{1,2}[Uu][Ss][Ee][Rr][Ss][\\/]{1,2})(\w[\w.-]*)")
 FAKE_HOME = {"user", "username", "you", "yourname", "your-name", "me", "name", "example", "runner", "ubuntu",
              "vscode", "node", "app", "shared", "public", "default", "foo"}
 RULES = ("private-file", "secret", "private-word", "big-file", "photo-location", "data-file",
-         "email", "phone", "home-path", "outside-link", "identity")
+         "email", "phone", "home-path", "outside-link", "identity", "unchecked",
+         "pdf-author", "video-location", "video-metadata")
+
+
+def fake_email(match):
+    # An scp-style Git remote has a repository path immediately after the host.
+    return FAKE_EMAIL.search(match.group()) or GIT_PATH.match(match.string, match.end())
 
 
 def fake_phone(match):
-    return re.sub(r"\D", "", match.group())[-7:-4] == "555"
+    number = match.group()
+    if number.startswith("+") and not number.startswith("+1"):
+        # A plus also introduces added lines and hunk offsets in a diff.
+        if re.fullmatch(r"\+\d{1,3}(?:\.\d{1,3}){3}", number):
+            return all(int(part) <= 255 for part in number[1:].split("."))
+        before = match.string[max(0, match.start() - 48):match.start()]
+        return (re.match(r"\+20\d\d-(?:0[1-9]|1[012])-(?:0[1-9]|[12]\d|3[01]) ", number) is not None
+                or re.search(r"@@ -\d+(?:,\d+)? $", before) is not None)
+    after = match.string[match.end():match.end() + 2]
+    if re.fullmatch(r"\d{3}\.\d{3}\.\d{4}", number) and re.match(r"\.\d", after):
+        return True  # first three parts of a longer version number
+    return re.sub(r"\D", "", number)[-7:-4] == "555"
 
 
 class Problem(Exception):
@@ -292,13 +317,48 @@ def open_note(raw):
     for name in (encoding.group(1).decode("latin-1") if encoding else "utf-8", "utf-8", "latin-1"):
         try:
             text = raw.decode(name)
-        except (LookupError, UnicodeDecodeError):
+        except (LookupError, ValueError):
             continue
         if text.startswith(("tree ", "object ")):
             break
     # A merge of a signed tag keeps a copy of that tag in the headers, so read those too.
     head, gap, message = text.partition("\n\n")
     return PERSON.findall(head) + TRAILER.findall(message), PERSON.sub("", head) + gap + message
+
+
+class BlobStream:
+    """A single object from cat-file. Never read into the next object."""
+
+    def __init__(self, pipe, size):
+        self.pipe = pipe
+        self.remaining = size
+        self.prefix = pipe.read(min(size, 8192))
+        if len(self.prefix) != min(size, 8192):
+            raise Problem("git returned an incomplete file")
+        self.photo = None
+        self.location = False
+
+    def read(self, size):
+        size = min(size, self.remaining)
+        head, self.prefix = self.prefix[:size], self.prefix[size:]
+        data = head + self.pipe.read(size - len(head))
+        if len(data) != size:
+            raise Problem("git returned an incomplete file")
+        self.remaining -= size
+        # Previous releases checked EXIF and XMP in every ftyp file. Keep
+        # looking across box boundaries, even when skipping media data.
+        if self.photo is not None and not self.location:
+            self.photo.extend(data)
+            if len(self.photo) >= 262144 or not self.remaining:
+                self.location = has_location(self.photo)
+                del self.photo[:-65536]
+        return data
+
+    def finish(self):
+        while self.remaining:
+            self.read(65536)
+        if self.pipe.read(1) != b"\n":
+            raise Problem("git returned an incomplete file")
 
 
 class Blobs:
@@ -339,12 +399,172 @@ class Blobs:
 
 # ---- What counts as private -----------------------------------------------
 
+ZIP_DEPTH = 3
+ZIP_MEMBERS = 512
+ZIP_BYTES = 16 * 1024 * 1024
+
+
+def is_archive(path, data):
+    return (path.lower().endswith((".zip", ".docx", ".xlsx", ".pptx"))
+            or data.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")))
+
+
+def zip_member(data, info, end):
+    """Read a stored or deflated member. Never trust even a small reported size."""
+    import struct
+    import zipfile
+
+    at = info.header_offset
+    if at < 0 or at + 30 > end:
+        raise ValueError
+    # The 30-byte local header is followed by the name, extra fields, then data.
+    mark, flags, method, name, extra = struct.unpack_from("<4s2xHH16xHH", data, at)
+    start = at + 30 + name + extra
+    if (mark != b"PK\x03\x04" or flags != info.flag_bits or flags & 0x61
+            or method != info.compress_type or start + info.compress_size > end
+            or data[at + 30:at + 30 + name].decode("utf-8" if flags & 0x800 else "cp437") != info.orig_filename):
+        raise ValueError
+    raw = memoryview(data)[start:start + info.compress_size]
+    if method == zipfile.ZIP_DEFLATED:
+        # ZipFile.read can silently truncate output to the size in the directory.
+        stream = zlib.decompressobj(-15)
+        raw = stream.decompress(raw, info.file_size + 1)
+        if not stream.eof or stream.unused_data:
+            raise ValueError
+    elif method != zipfile.ZIP_STORED or len(raw) != info.file_size:
+        raise ValueError
+    if len(raw) != info.file_size or zlib.crc32(raw) != info.CRC:
+        raise ValueError
+    return bytes(raw)
+
+
+def office_text(data):
+    """Join text split by formatting runs, without building a tree or accepting a DTD."""
+    from io import StringIO
+    from xml.parsers import expat
+
+    text = StringIO()
+    depth = 0
+    in_text = False
+
+    def reject(*args):
+        raise ValueError
+
+    def start(tag, attributes):
+        nonlocal depth, in_text
+        in_text = tag.rpartition(":")[-1] in ("t", "v", "instrText")
+        depth += 1
+        if depth > 128:
+            raise ValueError
+
+    def separate(tag):
+        nonlocal depth, in_text
+        in_text = False
+        depth -= 1
+        if tag.rpartition(":")[-1] in ("p", "br", "tab", "si", "c", "row"):
+            text.write("\n")
+
+    parser = expat.ParserCreate()
+    parser.StartDoctypeDeclHandler = reject
+    parser.StartElementHandler = start
+    # Drop layout whitespace between runs. Keep spaces in actual text nodes.
+    parser.CharacterDataHandler = lambda part: text.write(part) if in_text or part.strip() else None
+    parser.EndElementHandler = separate
+    try:
+        parser.Parse(data, True)
+    except (expat.ExpatError, LookupError) as error:
+        raise ValueError from error
+    return text.getvalue()
+
+
+def check_archive(data, words, budget=None):
+    """Scan members in memory. All nested archives spend the same allowance."""
+    import io
+    import struct
+    import warnings
+    import zipfile
+
+    limited = LOOK, "unchecked", 0, "could not look inside all of this archive within the scan limits"
+    damaged = LOOK, "unchecked", 0, "could not look inside a damaged, encrypted or unsupported archive"
+    if budget is None:
+        budget = {"depth": 0, "members": ZIP_MEMBERS, "bytes": ZIP_BYTES}
+    # ZipFile builds the whole directory on open. Bound that allocation even if the
+    # directory's own count is wrong. Stored nested ZIPs may also contain this mark.
+    if budget["depth"] >= ZIP_DEPTH or len(data) > ZIP_BYTES or data.count(b"PK\x01\x02") > 2 * ZIP_MEMBERS:
+        yield limited
+        return
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)  # malformed ZIP metadata may include names
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                entries = sorted(archive.infolist(), key=lambda item: item.header_offset)
+                end = archive.start_dir
+                comment = archive.comment
+    except (zipfile.BadZipFile, OSError, ValueError, NotImplementedError, OverflowError, struct.error, UserWarning):
+        yield damaged
+        return
+
+    # A ZIP reader can accept an empty or truncated directory despite leftover
+    # local entries. Report the inconsistency and still scan what is readable.
+    footer = len(data) - len(comment) - 22
+    if (footer < 0 or data[footer:footer + 4] != b"PK\x05\x06"
+            or int.from_bytes(data[footer + 10:footer + 12], "little") != len(entries)
+            or (not entries and end != 0) or (entries and entries[0].header_offset != 0)):
+        yield damaged
+    for text in decode(comment):
+        yield from check_text(text, words)
+    budget["depth"] += 1
+    try:
+        for index, info in enumerate(entries):
+            if not budget["members"]:
+                yield limited
+                return
+            budget["members"] -= 1
+            for text in decode(info.comment):
+                yield from check_text(text, words)
+            path = info.filename.replace("\\", "/")
+            if not path or "\0" in info.orig_filename:
+                yield damaged
+                continue
+            if info.file_size > budget["bytes"] or info.file_size > BIG:
+                yield from check_name(path, words, "file name")
+                yield from file_kind(path, b"")
+                if info.file_size > BIG:
+                    yield STOP, "big-file", 0, "archive contains a large file, not searched"
+                yield limited
+                continue
+            # Charge even failed reads, including CRC errors.
+            budget["bytes"] -= info.file_size
+            boundary = entries[index + 1].header_offset if index + 1 < len(entries) else end
+            try:
+                raw = zip_member(data, info, min(end, boundary))
+            except (ValueError, zlib.error, struct.error):
+                yield from check_name(path, words, "file name")
+                yield from file_kind(path, b"")
+                yield damaged
+                continue
+            if path.endswith("/") and not raw:
+                yield from check_name(path, words, "folder name")
+                continue
+            mode = "120000" if info.external_attr >> 28 == 10 else "100644"
+            yield from check_payload(mode, path, raw, words, budget)
+            if re.search(r"(^|/)(word|xl|ppt|docProps)/.*\.xml$", path, re.I):
+                try:
+                    text = office_text(raw)
+                except ValueError:
+                    yield damaged
+                    continue
+                yield from check_text(text, words)
+    finally:
+        budget["depth"] -= 1
+
+
 def is_photo(data):
     return (data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n" or data[4:8] == b"ftyp"
             or data[:4] == b"RIFF" and data[8:12] == b"WEBP" or data[:4] in (b"II*\0", b"MM\0*"))
 
 
-def has_location(data):
+def has_location(data, budget=None):
     """True when a photo carries GPS coordinates.
 
     JPEG, HEIC, PNG, WebP and TIFF wrap the same EXIF block in different ways, so look for the
@@ -352,22 +572,199 @@ def has_location(data):
     """
     for mark, order in ((b"II*\0", "little"), (b"MM\0*", "big")):
         start = data.find(mark)
-        budget = [200000]  # rows to read, so that a crafted file cannot keep us here for hours
-        while start >= 0 and budget[0] > 0:
-            if exif_location(data, start, order, budget):
+        rows = [200000]  # rows to read, so that a crafted file cannot keep us here for hours
+        while start >= 0 and rows[0] > 0:
+            if exif_location(data, start, order, rows):
                 return True
             start = data.find(mark, start + 1)
     # Some editors store the location as XMP text instead. All zeros means it was wiped.
-    for text in (data, unpack_png_text(data)):
-        for value in re.findall(rb"\bGPSL(?:at|ong)itude\s{0,9}(?:=\s{0,9}[\"']|>)([^\"'<]{0,60})", text):
-            if re.search(rb"[1-9]", value):
+    for text in unpack_png_text(data, budget):
+        for match in re.finditer(rb"\bGPSL(?:at|ong)itude\s{0,9}(?:=\s{0,9}[\"']|>)([^\"'<]{0,60})", text):
+            if re.search(rb"[1-9]", match[1]):
                 return True
     return False
 
 
-def unpack_png_text(data):
-    """PNG files can hold compressed text."""
-    found, at = [], 8
+def is_video(path, prefix):
+    """Recognize renamed movies too. HEIF and AVIF photos also start with ftyp."""
+    if path.lower().endswith((".mp4", ".mov", ".m4v", ".qt", ".3gp", ".3g2")):
+        return True
+    if prefix[4:8] in (b"moov", b"mdat"):
+        return prefix[:1] == b"\0"
+    brand = prefix[16:20] if prefix[:4] == b"\0\0\0\1" else prefix[8:12]
+    return prefix[4:8] == b"ftyp" and brand in (
+        b"qt  ", b"isom", b"iso2", b"iso3", b"iso4", b"iso5", b"iso6", b"mp41", b"mp42",
+        b"avc1", b"M4V ", b"3gp4", b"3gp5", b"3gp6", b"MSNV", b"dash")
+
+
+def video_tag(key, data, words, form=1):
+    """Only inspect metadata values. Movie frames can contain any sequence of bytes."""
+    key = key.lower().removeprefix(b"com.apple.quicktime.")
+    location = False
+    if key == b"loci":
+        # 3GPP name, role, then longitude, latitude and altitude in fixed point.
+        name, sep, rest = data[6:].partition(b"\0")
+        if not sep or len(rest) < 13:
+            raise ValueError
+        location = any(rest[1:9])
+        # A place name and optional notes can remain after the coordinates are removed.
+        data = name + b"\n" + rest[13:].partition(b"\0")[2]
+    if form == 2 or data.startswith((b"\xfe\xff", b"\xff\xfe")):
+        text = data.decode("utf-16" if data.startswith((b"\xfe\xff", b"\xff\xfe")) else "utf-16-be")
+    else:
+        text = data.decode("utf-8", "replace")
+    text = text.strip("\0 \r\n\t")
+    if key in (b"\xa9xyz", b"location.iso6709", b"location"):
+        # ISO 6709 has two signed coordinates and an optional altitude. Ignore wiped pairs.
+        pair = re.search(r"[+-]\d{1,6}(?:\.\d+)?[+-]\d{1,7}(?:\.\d+)?", text)
+        if pair:
+            location = re.search("[1-9]", pair.group())
+        elif text:
+            key = b"location.name"
+    if key in (b"xmp_", b"xml "):
+        location = has_location(data)
+    if location:
+        yield STOP, "video-location", 0, "video contains a GPS location"
+    if not text:
+        return
+    if key in (b"\xa9art", b"\xa9aut", b"\xa9cmt", b"\xa9des", b"\xa9nam", b"\xa9cpy", b"\xa9wrt",
+               b"\xa9mak", b"\xa9mod", b"\xa9dir", b"\xa9ope", b"\xa9hst", b"\xa9src", b"\xa9inf",
+               b"aart", b"auth", b"perf", b"cprt", b"desc", b"titl", b"name", b"apid",
+               b"artist", b"author", b"creator", b"owner", b"copyright", b"comment", b"description",
+               b"title", b"displayname", b"make", b"model", b"serialnumber", b"location.name", b"loci",
+               b"director", b"producer", b"publisher", b"keywords", b"information"):
+        yield LOOK, "video-metadata", 0, "video tags may identify a person, place or device"
+    for level, rule, _, reason in check_text(text, words):
+        yield level, rule, 0, "video tag: " + reason
+
+
+def check_video(stream, size, words):
+    """Walk QuickTime and MP4 boxes in one pass, even when moov follows a large mdat."""
+    at, boxes_left, bytes_left = 0, 50000, 2 * 1024 * 1024
+
+    def read(count, discard=False):
+        nonlocal at
+        data = bytearray()
+        while count:
+            chunk = stream.read(min(65536, count))
+            if not chunk:
+                raise ValueError
+            at += len(chunk)
+            count -= len(chunk)
+            if not discard:
+                data.extend(chunk)
+        return bytes(data)
+
+    def value(end):
+        nonlocal bytes_left
+        bytes_left -= end - at
+        if bytes_left < 0:
+            raise ValueError
+        return read(end - at)
+
+    def boxes(end, meta=False):
+        nonlocal boxes_left
+        # MP4 meta starts with version and flags. QuickTime starts with the first child size.
+        if meta and end - at < 4:
+            raise ValueError
+        first = read(4) if meta else b""
+        if first == b"\0" * 4:
+            first = b""
+        while first or at < end:
+            start = at - len(first)
+            boxes_left -= 1
+            if boxes_left < 0 or end - start < 8:
+                raise ValueError
+            length = int.from_bytes(first or read(4), "big")
+            first = b""
+            kind = read(4)
+            if length == 1:
+                if end - at < 8:
+                    raise ValueError
+                length = int.from_bytes(read(8), "big")
+            elif length == 0:
+                length = end - start
+            stop = start + length
+            if not at <= stop <= end:
+                raise ValueError
+            yield kind, stop
+            if at < stop:
+                read(stop - at, discard=True)
+
+    found_movie = False
+
+    def walk(end, depth=0, meta=False):
+        nonlocal found_movie
+        if depth > 12:
+            raise ValueError
+        keys = []
+        for kind, stop in boxes(end, meta):
+            if kind == b"moov":
+                found_movie = True
+            if kind in (b"moov", b"trak", b"udta", b"meta", b"mdia"):
+                yield from walk(stop, depth + 1, kind == b"meta")
+            elif kind == b"keys":
+                if stop - at < 8:
+                    raise ValueError
+                count = int.from_bytes(read(8)[4:], "big")
+                if count > 4096:
+                    raise ValueError
+                for _, key_end in boxes(stop):
+                    if len(keys) >= count or not 0 < key_end - at <= 4096:
+                        raise ValueError
+                    keys.append(value(key_end))
+                if len(keys) != count:
+                    raise ValueError
+            elif kind == b"ilst":
+                # iTunes uses four-letter names. QuickTime uses one-based indices into keys.
+                for key, item_end in boxes(stop):
+                    if key[:1] == b"\0":
+                        index = int.from_bytes(key, "big")
+                        if not 1 <= index <= len(keys):
+                            raise ValueError
+                        key = keys[index - 1]
+                    for tag, tag_end in boxes(item_end):
+                        if tag == b"data":
+                            if tag_end - at < 8:
+                                raise ValueError
+                            form = int.from_bytes(read(8)[:4], "big")
+                            if form in (0, 1, 2) and key != b"covr":
+                                yield from video_tag(key, value(tag_end), words, form)
+            elif kind.startswith(b"\xa9") or kind in (b"name", b"loci", b"XMP_", b"xml ", b"auth",
+                                                     b"perf", b"cprt", b"desc", b"titl"):
+                data = value(stop)
+                # Older QuickTime strings have a two-byte length and a language code.
+                if kind.startswith(b"\xa9") and len(data) >= 4 and int.from_bytes(data[:2], "big") == len(data) - 4:
+                    data = data[4:]
+                elif kind in (b"auth", b"perf", b"cprt", b"desc", b"titl") and data.startswith(bytes(4)):
+                    data = data[6:]
+                yield from video_tag(kind, data, words)
+            elif kind == b"uuid":
+                if stop - at < 16:
+                    raise ValueError
+                if read(16) == bytes.fromhex("be7acfcb97a942e89c71999491e3afac"):
+                    yield from video_tag(b"XMP_", value(stop), words)
+            elif kind == b"cmov":
+                raise ValueError  # compressed movie header
+
+    try:
+        if size < 8:
+            raise ValueError
+        seen = set()
+        for finding in walk(size):
+            if finding not in seen:
+                seen.add(finding)
+                yield finding
+        if not found_movie:
+            raise ValueError
+    except ValueError:
+        yield LOOK, "unchecked", 0, "could not check all video tags, malformed or too complex"
+
+
+def unpack_png_text(data, budget=None):
+    """Scan one compressed chunk at a time, even in a ZIP full of pictures."""
+    yield data
+    at = 8
     while data[:4] == b"\x89PNG" and at + 8 <= len(data):
         size, kind = int.from_bytes(data[at:at + 4], "big"), data[at + 4:at + 8]
         if kind in (b"iTXt", b"zTXt"):
@@ -378,12 +775,23 @@ def unpack_png_text(data):
                 packed, rest = True, rest[1:]
             if packed:
                 try:
-                    text = zlib.decompressobj().decompress(rest, 1 << 20)
-                    found.extend([text] if b"GPSL" in text else [])
+                    limit = min(1 << 20, budget["bytes"]) if budget is not None else 1 << 20
+                    if not limit:
+                        budget["partial"] = True
+                        return
+                    decoder = zlib.decompressobj()
+                    text = decoder.decompress(rest, limit)
+                    if budget is not None:
+                        budget["bytes"] -= len(text)
+                        if not decoder.eof:
+                            budget["partial"] = True
+                    if b"GPSL" in text:
+                        yield text
                 except zlib.error:
-                    pass
+                    if budget is not None:
+                        budget["bytes"] -= limit
+                        budget["partial"] = True
         at += 12 + size
-    return b"\n".join(found)
 
 
 def exif_location(data, start, order, budget):
@@ -407,6 +815,185 @@ def exif_location(data, start, order, budget):
             if any(number(start + value + 8 * n, 4) for n in range(3)):
                 return True
     return False
+
+
+PDF_LIMIT = 4 * 1024 * 1024  # total decoded stream bytes, including uncompressed streams
+PDF_TOKEN = re.compile(rb"%[^\r\n]*|<<|>>|[<(\[\]]|/?[^\s\x00()<>\[\]/%]+")
+PDF_ESCAPE = re.compile(rb"\\([0-7]{1,3}|\r\n|.)|[()]", re.S)
+PDF_INFO = {b"/Author", b"/Title", b"/Subject", b"/Keywords", b"/Creator", b"/Producer"}
+
+
+def pdf_string(data, start):
+    """Read a hex or balanced literal string. Return its bytes and the next offset."""
+    limit = min(len(data), start + 256 * 1024)
+    if data[start] == ord("<"):
+        end = data.index(b">", start, limit)
+        digits = b"".join(data[start + 1:end].split())
+        raw = bytes.fromhex((digits + b"0" * (len(digits) % 2)).decode("ascii"))
+    else:
+        raw, depth, pos = bytearray(), 1, start + 1
+        escapes = {b"n": b"\n", b"r": b"\r", b"t": b"\t", b"b": b"\b", b"f": b"\f",
+                   b"\r": b"", b"\n": b"", b"\r\n": b""}
+        for match in PDF_ESCAPE.finditer(data, pos, limit):
+            raw.extend(data[pos:match.start()])
+            pos = match.end()
+            value = match[1]
+            if value is None:
+                depth += 1 if match[0] == b"(" else -1
+                if not depth:
+                    end = match.start()
+                    break
+                raw.extend(match[0])
+            elif value[:1] in b"01234567":
+                raw.append(int(value, 8) & 255)
+            else:
+                raw.extend(escapes.get(value, value))
+        else:
+            raise ValueError
+        raw = bytes(raw)
+    return raw, end + 1
+
+
+def pdf_stream(buf, pos, attrs, remaining):
+    """Return decoded bytes (None for unsupported streams) and the offset after endstream."""
+    eol = re.match(rb"[ \t]*(?:\r\n?|\n)", buf[pos:pos + 64])
+    if not eol:
+        raise ValueError
+    pos += eol.end()
+    # A literal string can itself contain "endstream". Prefer a direct length.
+    length = re.search(rb"/Length\s+(\d{1,9})\b(?!\s+\d+\s+R\b)", attrs)
+    if length:
+        end = pos + int(length[1])
+        marker = re.match(rb"(?:\r\n?|\n)?endstream\b", buf[end:end + 12])
+        if not marker:
+            raise ValueError
+        after = end + marker.end()
+    else:
+        end = buf.index(b"endstream", pos)
+        after = end + len(b"endstream")
+    body = buf[pos:end]
+    if re.search(rb"/Subtype\s*/Image\b", attrs):
+        return None, after
+    if re.search(rb"/Filter\b", attrs):
+        if not re.search(rb"/Filter\s*(?:/FlateDecode\b|\[\s*/FlateDecode\s*\])", attrs):
+            return None, after
+        # Stop the whole scan on a failed or over-budget inflate. Even failed
+        # attempts can cost the entire budget and a zero max_length is unlimited.
+        inflater = zlib.decompressobj()
+        body = inflater.decompress(body, remaining + 1)
+        if not inflater.eof or inflater.unused_data.strip():
+            raise ValueError
+    if len(body) > remaining:
+        raise ValueError
+    return body, after
+
+
+def check_pdf(data, words, budget=None):
+    """Read common PDF strings without rendering pages or following object references."""
+    unchecked = LOOK, "unchecked", 0, "PDF not checked in full, open it and check"
+    if len(data) > BIG or not data.startswith(b"%PDF-"):
+        yield unchecked
+        return
+    texts = []
+    readable = author = False
+    partial = not data.rstrip().endswith(b"%%EOF")
+    remaining, tokens, streams = PDF_LIMIT, 150000, 1024
+    if budget is not None:
+        remaining = min(remaining, budget["bytes"])
+
+    def read(buf, inside=False):
+        nonlocal readable, author, partial, remaining, tokens, streams
+        pos = header = 0
+        previous, parts, runs = b"", [], []
+        while True:
+            match = PDF_TOKEN.search(buf, pos)
+            if not match:
+                if len(runs) > 1:
+                    texts.append("".join(runs))
+                return
+            tokens -= 1
+            if tokens < 0:
+                raise ValueError
+            token, pos = match[0], match.end()
+            if token.startswith(b"%"):
+                continue
+            if token.startswith(b"/") and b"#" in token:
+                token = re.sub(rb"#([0-9A-Fa-f]{2})", lambda m: bytes([int(m[1], 16)]), token)
+            if token in (b"BT", b"ET", b"Td", b"TD", b"T*", b"Tm", b"'", b'"'):
+                # Keep the individual strings too, so joining doesn't erase boundaries.
+                if len(runs) > 1:
+                    texts.append("".join(runs))
+                runs.clear()
+            if token == b"/Encrypt":
+                partial = True
+                return
+            if token == b"obj":
+                header = pos
+            elif token == b"stream" and not inside:
+                streams -= 1
+                if streams < 0:
+                    raise ValueError
+                attrs = buf[header:match.start()]
+                try:
+                    body, pos = pdf_stream(buf, pos, attrs, remaining)
+                except (ValueError, zlib.error):
+                    # A damaged compressed stream may already have inflated to the cap.
+                    if budget is not None:
+                        budget["bytes"] -= remaining
+                    raise
+                header = pos
+                if body is None:
+                    partial = True
+                    continue
+                remaining -= len(body)
+                if budget is not None:
+                    budget["bytes"] -= len(body)
+                try:
+                    if re.search(rb"/Type\s*/Metadata\b", attrs):
+                        texts.append(body.decode("utf-8"))
+                    else:
+                        read(body, True)
+                except ValueError:
+                    partial = True
+            elif token in (b"(", b"<"):
+                raw, pos = pdf_string(buf, match.start())
+                if not inside and previous not in PDF_INFO:
+                    previous = token
+                    continue  # binary strings, e.g. trailer IDs
+                versions = decode(raw)
+                value = versions[-1] if versions else ""
+                if not versions or "\ufffd" in value or re.search(r"[\x00-\x08\x0e-\x1f]", value):
+                    partial = True
+                if previous in PDF_INFO:
+                    texts.append(value)
+                    if previous == b"/Author" and (value.strip() or not versions):
+                        author = True
+                else:
+                    parts.append(value)
+            elif token in (b"Tj", b"TJ", b"'", b'"') and inside:
+                # TJ arrays can split even a single word at kerning adjustments.
+                text = "".join(parts)
+                runs.append(text)
+                if text.strip():
+                    texts.append(text)
+                    readable = True
+                parts.clear()
+            elif token == b"[" or token == b"ET":
+                parts.clear()
+            elif previous in PDF_INFO and token != b"null":
+                partial = True  # indirect metadata
+            previous = token
+
+    try:
+        read(data)
+    except (ValueError, zlib.error):
+        partial = True
+    if author:
+        yield LOOK, "pdf-author", 0, "PDF contains an author name"
+    for level, rule, _, reason in check_text("\n".join(texts), words):
+        yield level, rule, 0, reason
+    if partial or not readable:
+        yield unchecked
 
 
 class Words:
@@ -499,13 +1086,16 @@ def check_text(text, words):
         yield STOP, "private-word", spelled.count("\n", 0, start) + 1, "contains one of your private words"
         break
     for rule, label, hint, pattern, is_fake in (
-            ("email", "email address", "@", EMAIL, lambda m: FAKE_EMAIL.search(m.group())),
+            ("email", "email address", "@", EMAIL, fake_email),
             ("phone", "phone number", "", PHONE, fake_phone),
             ("home-path", "home folder path with a user name", "", HOME, lambda m: m.group(1).lower() in FAKE_HOME)):
-        hits = [m for m in pattern.finditer(text) if not is_fake(m)] if hint in text else []
-        if hits:
-            more = " (%d in this file)" % len(hits) if len(hits) > 1 else ""
-            yield LOOK, rule, line(hits[0]), label + more
+        if hint in text:
+            hits = (m for m in pattern.finditer(text) if not is_fake(m))
+            first = next(hits, None)
+            if first:
+                count = 1 + sum(1 for _ in hits)
+                more = " (%d in this file)" % count if count > 1 else ""
+                yield LOOK, rule, line(first), label + more
 
 
 def decode(data):
@@ -549,14 +1139,53 @@ def check_name(name, words, what):
 
 def check_file(mode, blob, path, blobs, words, big_ok):
     yield from check_name(path, words, "file name")
-    private = PRIVATE_FILE.search(path) and not SAFE_FILE.search(path)
     size = blobs.size(blob)
-    if size > BIG and not big_ok:
-        if private:
+    over = size > BIG and not big_ok
+    if over:
+        if PRIVATE_FILE.search(path) and not SAFE_FILE.search(path):
             yield STOP, "private-file", 0, "this kind of file usually holds keys or personal data"
-        yield STOP, "big-file", 0, "%d MB, not searched; big files stay in history forever" % (size // 1048576)
+        movie = mode != "120000" and is_video(path, b"")
+        scope = "only video metadata checked" if movie else "not searched"
+        yield STOP, "big-file", 0, "%d MB, %s; big files stay in history forever" % (size // 1048576, scope)
+        if not movie:
+            if is_archive(path, b""):
+                yield LOOK, "unchecked", 0, "could not look inside this large archive"
+            elif path.lower().endswith(".pdf"):
+                yield LOOK, "unchecked", 0, "large PDF not checked"
+            return
+
+    pipe, actual = blobs.ask("--batch", blob)
+    stream = BlobStream(pipe.stdout, actual)
+    try:
+        prefix = stream.prefix
+        movie = mode != "120000" and is_video(path, prefix)
+        # A name alone must not hide a renamed text file, photo or archive.
+        if movie and not over and prefix[4:8] != b"ftyp":
+            movie = not (is_archive(path, prefix) or prefix.startswith(b"%PDF-") or is_photo(prefix)
+                         or decode(prefix))
+        if movie:
+            if not over:
+                yield from file_kind(path, prefix)
+            if is_photo(prefix):
+                stream.photo = bytearray()
+            yield from check_video(stream, actual, words)
+        else:
+            yield from check_payload(mode, path, stream.read(actual), words, None, big_ok, named=True)
+    finally:
+        stream.finish()
+    if stream.location:
+        yield STOP, "photo-location", 0, "video contains photo GPS metadata"
+
+
+def check_payload(mode, path, data, words, budget=None, big_ok=False, named=False):
+    """Use the same checks for a Git file and for each archive member."""
+    if not named:
+        yield from check_name(path, words, "file name")
+    yield from file_kind(path, data, mode)
+    if len(data) > BIG and not big_ok:
+        yield STOP, "big-file", 0, "large archive member, not searched"
+        yield LOOK, "unchecked", 0, "could not look inside this large archive member"
         return
-    data = blobs.read(blob)
     if mode == "120000":
         target = text_of(data)
         goes = posixpath.normpath(posixpath.join(posixpath.dirname(path), target.replace("\\", "/")))
@@ -564,23 +1193,37 @@ def check_file(mode, blob, path, blobs, words, big_ok):
             yield LOOK, "outside-link", 0, "link to a place outside this repository"
         yield from check_text(target, words)
         return
+    if is_archive(path, data):
+        yield from check_archive(data, words, budget)
+    if path.lower().endswith(".pdf") or data[:1024].lstrip().startswith(b"%PDF-"):
+        yield from check_pdf(data, words, budget)
+    if is_video(path, data):
+        yield from check_video(io.BytesIO(data), len(data), words)
+    if is_photo(data) and has_location(data, budget):
+        yield STOP, "photo-location", 0, "photo contains the GPS location where it was taken"
+    if budget is not None and budget.pop("partial", False):
+        yield LOOK, "unchecked", 0, "could not look inside all photo metadata in this archive"
+    for text in decode(data):
+        yield from check_text(text, words)
+
+
+def file_kind(path, data, mode="100644"):
+    if mode == "120000":
+        return
+    private = PRIVATE_FILE.search(path) and not SAFE_FILE.search(path)
     if private and not is_harmless(path, data):
         yield STOP, "private-file", 0, "this kind of file usually holds keys or personal data"
     elif data[:1] == b"\x30" and (b"\x02\x01\x00" in data[2:7] or b"\x02\x01\x01\x04" in data[2:8]) and re.search(r"\.(der|key)$", path, re.I):
         yield STOP, "secret", 0, "looks like a real private key"
     if DATA_FILE.search(path) or private and data[:2] == b"PK":
         yield LOOK, "data-file", 0, "document or data export, open it and check"
-    if is_photo(data) and has_location(data):
-        yield STOP, "photo-location", 0, "photo contains the GPS location where it was taken"
-    for text in decode(data):
-        yield from check_text(text, words)
 
 
 # ---- Putting it together --------------------------------------------------
 
 def mask(email):
     name, at, host = email.partition("@")
-    return email if not at or FAKE_EMAIL.search(email) else name[:1] + "***@" + host
+    return email if not at else name[:1] + "***@" + host
 
 
 def show(text, words):
@@ -590,6 +1233,7 @@ def show(text, words):
         text = pattern.sub("***", text) if hint in text else text
     text = EMAIL.sub(lambda m: mask(m.group()), text)
     text = PHONE.sub(lambda m: m.group() if fake_phone(m) else "***", text)
+    text = HOME.sub(lambda m: m.group() if m[1].lower() in FAKE_HOME else m.group()[:-len(m[1])] + "***", text)
     for _ in range(len(text) if words else 0):
         spot = next(words.find(text), None)
         if not spot:

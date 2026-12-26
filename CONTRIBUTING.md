@@ -31,5 +31,5 @@ Say what you ran, what you expected and what happened. Replace private details w
 ## Good places to start
 
 1. Use it on a real Windows project and report anything confusing. So far only the automated tests run there.
-2. Find locations in videos. Phones save them there too.
-3. Recognize phone numbers from outside North America without raising false alarms.
+2. Add tests for a video tag or PDF field that pushpeek misses.
+3. Add made-up examples to `tests/test_accuracy.py` before changing a pattern.
