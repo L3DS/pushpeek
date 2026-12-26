@@ -170,29 +170,47 @@ class Blobs:
 
 # ---- What counts as private -----------------------------------------------
 
+def is_photo(data):
+    return (data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n" or data[4:8] == b"ftyp"
+            or data[:4] == b"RIFF" and data[8:12] == b"WEBP" or data[:4] in (b"II*\0", b"MM\0*"))
+
+
 def has_location(data):
-    """True when a JPEG carries GPS coordinates in its EXIF block."""
-    if data[:2] != b"\xff\xd8":
-        return False
-    at = 2
-    while at + 4 <= len(data) and data[at] == 0xFF and data[at + 1] != 0xDA:
-        length = int.from_bytes(data[at + 2:at + 4], "big")
-        block = data[at + 4:at + 2 + length]
-        if data[at + 1] == 0xE1 and block[:6] == b"Exif\0\0":
-            tiff = block[6:]
-            order = "little" if tiff[:2] == b"II" else "big"
+    """True when a photo carries GPS coordinates.
 
-            def entries(start):
-                count = int.from_bytes(tiff[start:start + 2], order)
-                for n in range(count):
-                    row = tiff[start + 2 + 12 * n:start + 14 + 12 * n]
-                    if len(row) == 12:
-                        yield int.from_bytes(row[:2], order), int.from_bytes(row[8:], order)
+    JPEG, HEIC, PNG, WebP and TIFF wrap the same EXIF block in different ways, so look for the
+    block itself and then read it strictly. Random bytes do not pass the checks below.
+    """
+    for mark, order in ((b"II*\0", "little"), (b"MM\0*", "big")):
+        start = data.find(mark)
+        while start >= 0:
+            if exif_location(data, start, order):
+                return True
+            start = data.find(mark, start + 1)
+    # Some editors store the location as XMP text instead.
+    return re.search(rb"exif:GPSLatitude\s*(?:=\s*[\"']|>)\s*\d", data) is not None
 
-            for tag, value in entries(int.from_bytes(tiff[4:8], order)):
-                if tag == 0x8825 and any(t in (2, 4) for t, _ in entries(value)):
-                    return True
-        at += 2 + max(length, 2)
+
+def exif_location(data, start, order):
+    def number(at, size):
+        return int.from_bytes(data[at:at + size], order)
+
+    def entries(offset):
+        at = start + offset
+        for n in range(number(at, 2) if offset >= 8 else 0):
+            row = at + 2 + 12 * n
+            if row + 12 > len(data):
+                return
+            yield number(row, 2), number(row + 2, 2), number(row + 4, 4), number(row + 8, 4)
+
+    for tag, kind, count, value in entries(number(start + 4, 4)):
+        if (tag, kind, count) == (0x8825, 4, 1):
+            for tag, kind, count, value in entries(value):
+                # Latitude or longitude: three fractions. All zeros means it was wiped.
+                if tag in (2, 4) and (kind, count) == (5, 3):
+                    parts = data[start + value:start + value + 24]
+                    if len(parts) == 24 and any(parts):
+                        return True
     return False
 
 
@@ -280,7 +298,7 @@ def check_file(mode, blob, path, blobs, words, big_ok):
         if data.startswith(b"/") or re.match(rb"[A-Za-z]:", data):
             yield LOOK, "outside-link", 0, "link to a place outside this repository"
         return
-    if has_location(data):
+    if is_photo(data) and has_location(data):
         yield STOP, "photo-location", 0, "photo contains the GPS location where it was taken"
     if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
         text = data.decode("utf-16", "replace")

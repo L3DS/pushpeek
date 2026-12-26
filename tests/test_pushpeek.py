@@ -15,15 +15,19 @@ MAIL = "pat.doe" + "@" + "acme.notreal"
 SAFE = "dev" + "@" + "users.noreply.github.com"
 
 
-def photo(gps, order="little"):
-    """The smallest JPEG header that carries EXIF, with or without a location."""
+def exif(gps, order="little", wiped=False):
+    """A small EXIF block, with or without a location."""
     def n(value, size):
         return value.to_bytes(size, order)
-    tag = 0x8825 if gps else 0x0112
-    first = n(1, 2) + n(tag, 2) + n(4, 2) + n(1, 4) + n(26, 4) + n(0, 4)
-    second = n(1, 2) + n(2, 2) + n(5, 2) + n(3, 4) + n(0, 4) + n(0, 4)
-    tiff = (b"II" if order == "little" else b"MM") + n(42, 2) + n(8, 4) + first + second
-    block = b"Exif\0\0" + tiff
+    first = n(1, 2) + n(0x8825 if gps else 0x0112, 2) + n(4, 2) + n(1, 4) + n(26, 4) + n(0, 4)
+    second = n(1, 2) + n(2, 2) + n(5, 2) + n(3, 4) + n(44, 4) + n(0, 4)
+    degrees = b"".join(n(0 if wiped else v, 4) for v in (12, 1, 34, 1, 56, 1))
+    return (b"II" if order == "little" else b"MM") + n(42, 2) + n(8, 4) + first + second + degrees
+
+
+def photo(gps, order="little", wiped=False):
+    """The smallest JPEG header that carries EXIF."""
+    block = b"Exif\0\0" + exif(gps, order, wiped)
     return b"\xff\xd8\xff\xe1" + (len(block) + 2).to_bytes(2, "big") + block + b"\xff\xd9"
 
 
@@ -132,6 +136,25 @@ class Finds(Case):
         self.assertIn("little.jpg", out)
         self.assertIn("big.jpg", out)
         self.assertNotIn("plain-", out)
+
+    def test_photo_location_in_other_formats(self):
+        def wrap(block):
+            return {"phone.heic": b"\0\0\0\x18ftypheic" + b"\0" * 40 + b"\0\0\0\x06Exif\0\0" + block,
+                    "shot.png": b"\x89PNG\r\n\x1a\n" + len(block).to_bytes(4, "big") + b"eXIf" + block,
+                    "web.webp": b"RIFF\0\0\0\0WEBPEXIF" + block, "scan.tiff": block}
+        xmp = b"\xff\xd8\xff\xe1<x exif:GPSLatitude=\"%s\"/>\0"
+        self.commit({**wrap(exif(True, "big")), "xmp.jpg": xmp % b"12,34.5N"})
+        out = self.peek(code=1)
+        for name in ("phone.heic", "shot.png", "web.webp", "scan.tiff", "xmp.jpg"):
+            self.assertIn("STOP  " + name, out)
+
+    def test_photos_without_a_location(self):
+        cut = photo(True)
+        self.commit({"wiped.jpg": photo(True, wiped=True), "none.heic": b"\0\0\0\x18ftypheic" + exif(False),
+                     "cut.jpg": cut[:40], "empty.jpg": cut[:12], "xmp.jpg": b"\xff\xd8\xff exif:GPSLatitude=\"\"\0",
+                     "marks.png": b"\x89PNG\r\n\x1a\n" + b"II*\0MM\0*\xff\xff\xff\xff" * 500,
+                     "program.bin": b"\0" + exif(True)})
+        self.assertIn("Nothing private found", self.peek(code=0))
 
     def test_big_file(self):
         self.commit({"video.bin": b"\0" * (6 * 1024 * 1024)})

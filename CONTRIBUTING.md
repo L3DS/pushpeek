@@ -31,5 +31,5 @@ Say what you ran, what you expected and what happened. Replace private details w
 ## Good places to start
 
 1. Use it on a real Windows project and report anything confusing. So far only the automated tests run there.
-2. Find locations in HEIC and PNG photos as well as JPEG.
+2. Find locations in videos. Phones save them there too.
 3. Recognize phone numbers from outside North America without raising false alarms.

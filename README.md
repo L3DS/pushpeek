@@ -62,7 +62,7 @@ The exit code is 0 when nothing needs stopping, 1 for a stop, and 2 if the check
 | --- | --- | --- |
 | **STOP** | `.env` files, private keys, keychains, databases, mailboxes, contact cards | `private-file` |
 | **STOP** | Common API keys and tokens, and passwords inside links | `secret` |
-| **STOP** | JPEG photos that contain a GPS location | `photo-location` |
+| **STOP** | Photos that contain a GPS location: JPEG, HEIC, PNG, WebP and TIFF | `photo-location` |
 | **STOP** | Your own private words, such as a client name | `private-word` |
 | **STOP** | Files over 5 MB | `big-file` |
 | **LOOK** | Spreadsheets, documents, PDFs, SQL exports | `data-file` |
@@ -130,7 +130,7 @@ printf '%s\n' "$refs" | git lfs pre-push "$@"
 
 - A clean result is not proof. It finds common patterns, not every secret. An unusual password in a normal file will get past it.
 - It does not read inside zip files, PDFs, Office documents or other binary files. It lists documents so you can open them.
-- Photo locations are checked in JPEG files only, not HEIC, PNG or video.
+- Photo locations are not checked in videos, or in photos that a PDF or zip file contains.
 - It checks commits. It does not check uncommitted files, issues, pull requests or wikis.
 - "Already sent" means what your computer last saw on the remote. Run `git fetch` first if you are not sure.
 - On Windows it has only been run by the automated tests, which also cover macOS and Linux.

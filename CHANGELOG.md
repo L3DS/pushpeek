@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Finds GPS locations in HEIC, PNG, WebP and TIFF photos, not only JPEG, and in XMP text.
+- Does not stop on a photo whose location was wiped to zeros.
 - Works on Windows. The hook now skips the Windows `python3` shortcut that only opens the app store.
 
 ## 0.1.0 - 2026-12-25
