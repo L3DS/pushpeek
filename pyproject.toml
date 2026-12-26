@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pushpeek"
+description = "See what your next git push would make public, and stop it if it is private."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+keywords = ["git", "pre-push", "privacy", "secrets", "open-source"]
+dynamic = ["version"]
+
+[project.urls]
+Source = "https://github.com/L3DS/pushpeek"
+
+[project.scripts]
+pushpeek = "pushpeek:main"
+
+[tool.setuptools]
+py-modules = ["pushpeek"]
+
+[tool.setuptools.dynamic]
+version = { attr = "pushpeek.__version__" }

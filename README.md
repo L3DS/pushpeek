@@ -1,0 +1,148 @@
+# pushpeek
+
+**See what your next `git push` would make public, and stop it if it is private.**
+
+![pushpeek stopping a push that contains a deleted .env file, a photo with a location and a key](docs/demo.svg)
+
+You are about to push, or to turn a private repository public. Is there a `.env` in there from three weeks ago? A customer list? A photo that says where you live?
+
+pushpeek reads the exact commits that would be sent, including files you added and later deleted, and tells you in plain words. It is one Python file with no dependencies. Nothing is uploaded, and it never prints a key, phone number or address it finds.
+
+## Who it is for
+
+- Anyone publishing a project for the first time, especially one that started out private.
+- People who let AI coding agents commit for them and want a last check before it leaves the computer.
+- Freelancers and small teams with client names and exports close to their code.
+
+## Try it
+
+You need Git and Python 3.9 or later.
+
+```sh
+git clone https://github.com/L3DS/pushpeek.git
+python3 pushpeek/demo.py
+```
+
+The demo builds a throwaway repository full of made-up leaks and checks it. You should see the result in the picture above.
+
+Now run it on your own project:
+
+```sh
+cd my-project
+python3 /path/to/pushpeek/pushpeek.py
+```
+
+To get a `pushpeek` command you can use anywhere, install it with [pipx](https://pipx.pypa.io) or [uv](https://docs.astral.sh/uv/):
+
+```sh
+pipx install git+https://github.com/L3DS/pushpeek.git
+uv tool install git+https://github.com/L3DS/pushpeek.git
+```
+
+## Use it
+
+| Command | What it does |
+| --- | --- |
+| `pushpeek` | Checks the commits your next push of this branch would send |
+| `pushpeek --all` | Checks every commit, branch and tag. **Run this before making a repository public** |
+| `pushpeek --install-hook` | Checks automatically before every push in this repository |
+| `pushpeek --strict` | Also stops on the "look" items |
+| `pushpeek --remote NAME` | Compares with a different remote |
+| `pushpeek --gitleaks` | Also runs [gitleaks](https://github.com/gitleaks/gitleaks), if you have it, for many more key formats |
+
+The exit code is 0 when nothing needs stopping, 1 for a stop, and 2 if the check could not run.
+
+`--install-hook` copies pushpeek into `.git/hooks`. It will not replace a hook you already have (see [below](#you-already-have-a-pre-push-hook)). To remove it, delete `.git/hooks/pre-push`. To skip it once, use `git push --no-verify`.
+
+## What it checks
+
+| | Finds | Rule name |
+| --- | --- | --- |
+| **STOP** | `.env` files, private keys, keychains, databases, mailboxes, contact cards | `private-file` |
+| **STOP** | Common API keys and tokens, and passwords inside links | `secret` |
+| **STOP** | JPEG photos that contain a GPS location | `photo-location` |
+| **STOP** | Your own private words, such as a client name | `private-word` |
+| **STOP** | Files over 5 MB | `big-file` |
+| **LOOK** | Spreadsheets, documents, PDFs, SQL exports | `data-file` |
+| **LOOK** | Email addresses, North American phone numbers | `email`, `phone` |
+| **LOOK** | Paths that contain your user name, such as a home folder | `home-path` |
+| **LOOK** | Links to files outside the repository | `outside-link` |
+
+It searches commit and tag messages too. It also lists the names and emails attached to the commits, with the emails partly hidden, because Git publishes those as well.
+
+### Add your own private words
+
+Put one word or phrase per line in `~/.config/pushpeek/words` to use it everywhere, or in `.git/pushpeek-words` for one repository. Git never pushes either file.
+
+```text
+Project Falcon
+Blue Kettle Bakery
+```
+
+### Allow something on purpose
+
+Add a `.pushpeek-allow` file at the top of the repository. Each line is a rule name and a path. `*` matches anything, including folders.
+
+```text
+private-file  tests/certs/*.pem
+email         AUTHORS.md
+```
+
+This file is public, so do not put private words in it.
+
+## It said STOP. Now what?
+
+**If a real key was found, replace that key first** if it has ever left your computer.
+
+Deleting the file in a new commit is not enough, because the old commit is still sent.
+
+- **In your latest commit only:** fix the file as shown below, then run `git commit --amend`.
+- **A few commits back, on a branch you have pushed before:** run `git reset --soft "$(git merge-base HEAD @{upstream})"`. This folds your unsent commits into one set of changes, still staged. Fix the file, then commit.
+- **Already pushed, or deep in history:** use [git-filter-repo](https://github.com/newren/git-filter-repo), or start a new repository with a fresh first commit.
+- **Your email is showing:** GitHub gives you a [private address](https://docs.github.com/en/account-and-profile/how-tos/email-preferences/setting-your-commit-email-address) to use for commits. Set it, then run `git commit --amend --reset-author` to update your latest commit. Older commits keep the old address unless you rewrite them.
+
+To fix a file:
+
+- If it should not be there at all, run `git rm --cached FILE` and add its name to `.gitignore`.
+- If it only needs a line removed, edit it and run `git add FILE`. Without that, the old version is still what gets committed.
+
+Then run `pushpeek` again before you push.
+
+## You already have a pre-push hook
+
+Install the `pushpeek` command, then put this line above everything else in your hook:
+
+```sh
+pushpeek --hook "$1" || exit 1
+```
+
+Git gives the hook a list of what is being pushed, and it can only be read once. If another command needs it too, as `git lfs pre-push` does, save it first:
+
+```sh
+refs=$(cat)
+printf '%s\n' "$refs" | pushpeek --hook "$1" || exit 1
+printf '%s\n' "$refs" | git lfs pre-push "$@"
+```
+
+## Limits
+
+- A clean result is not proof. It finds common patterns, not every secret. An unusual password in a normal file will get past it.
+- It does not read inside zip files, PDFs, Office documents or other binary files. It lists documents so you can open them.
+- Photo locations are checked in JPEG files only, not HEIC, PNG or video.
+- It checks commits. It does not check uncommitted files, issues, pull requests or wikis.
+- "Already sent" means what your computer last saw on the remote. Run `git fetch` first if you are not sure.
+- It has been run on macOS. The tests also run on Linux in GitHub Actions. Windows has not been tested.
+
+## Other good tools
+
+- [gitleaks](https://github.com/gitleaks/gitleaks) and [TruffleHog](https://github.com/trufflesecurity/trufflehog) know far more kinds of keys. Use one of them as well if keys are your main worry.
+- [git-privacy-check](https://github.com/Reznov6896/git-privacy-check) goes deeper on private words and can look for the real values in your `.env`.
+- [repo-publication-audit](https://github.com/duy90utc528/repo-publication-audit) checks for missing community files such as a license.
+
+pushpeek is for the wider question, "is anything personal about to go out?", with no setup.
+
+## Help out
+
+Bug reports and small fixes are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md). Never paste a real secret into an issue.
+
+[MIT license](LICENSE)
