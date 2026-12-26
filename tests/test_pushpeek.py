@@ -65,7 +65,7 @@ class Case(unittest.TestCase):
     def peek(self, *args, code=None):
         done = subprocess.run([sys.executable, str(TOOL), *args], cwd=str(self.repo), env=self.env,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        out = done.stdout.decode()
+        out = done.stdout.decode(errors="replace")
         if code is not None:
             self.assertEqual(done.returncode, code, out)
         return out
@@ -205,7 +205,8 @@ class Finds(Case):
         self.assertIn("(tag message)", self.peek("--all", code=1))
 
     def test_odd_file_names(self):
-        self.commit({"sp ace/caf\u00e9\n.pem": "x"})
+        # Windows does not allow a line break in a file name.
+        self.commit({"sp ace/caf\u00e9" + ("" if os.name == "nt" else "\n") + ".pem": "x"})
         self.assertIn(".pem", self.peek(code=1))
 
     def test_allow_list(self):

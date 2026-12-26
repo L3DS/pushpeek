@@ -386,8 +386,12 @@ def install_hook():
     hook, copy = folder / "pre-push", folder / "pushpeek.py"
     script = "'" + copy.resolve().as_posix().replace("'", "'\\''") + "'"
     wanted = ("#!/bin/sh\n# Added by pushpeek. Delete this file to remove it.\n"
-              "command -v python3 >/dev/null 2>&1 && exec python3 " + script + ' --hook "$1"\n'
-              "exec python " + script + ' --hook "$1"\n').encode("utf-8", "surrogateescape")
+              # Run each one first: Windows has a python3 that only opens the app store.
+              "for python in python3 python py; do\n"
+              '  "$python" -c "" >/dev/null 2>&1 && exec "$python" ' + script + ' --hook "$1"\n'
+              "done\n"
+              'echo "pushpeek could not run: Python was not found" >&2\n'
+              "exit 2\n").encode("utf-8", "surrogateescape")
     if hook.is_symlink() or (hook.exists() and hook.read_bytes() != wanted):
         raise Problem("a pre-push hook already exists, so nothing was changed.\n" + HOOK_HELP)
     folder.mkdir(parents=True, exist_ok=True)
