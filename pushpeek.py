@@ -16,6 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import unicodedata
 import zlib
 from pathlib import Path
@@ -30,7 +31,7 @@ PRIVATE_FILE = re.compile(
     r"|credentials[^/]*\.json|client_secret[^/]*\.json|service[-_]account[^/]*\.json)$"
     r"|\.(pem|key|ppk|p12|pfx|jks|keystore|kdbx|keychain(-db)?)$"
     r"|\.(sqlite3?|db3?)(-(wal|shm|journal))?$|\.(mdb|accdb|dump|mbox|mbx|pst|olm|msg|emlx?|vcf|vcard)$", re.I)
-SAFE_FILE = re.compile(r"(^|/)[^/]*\.env[^/]*[._-](example|sample|template|dist)$|(^|/)thumbs\.db$", re.I)
+SAFE_FILE = re.compile(r"(^|/)[^/]*\.env[^/]*[._-](example|sample|template|dist)(\.(md|txt))?$|(^|/)thumbs\.db$", re.I)
 DATA_FILE = re.compile(
     r"\.(csv|tsv|xls[xmb]?|ods|numbers|doc[xm]?|odt|rtf|pages|pdf|ppt[xm]?|odp|ics|sql|bak|har)(\.(gz|bz2|xz|zst|zip))?$",
     re.I)
@@ -41,9 +42,11 @@ def fake_key(match):
 
 
 def fake_password(match):
-    user, password = match.group(1), match.group(2)
-    return (password.lower() in ("password", "pass", "passwd", "pwd", "changeme", "example", user.lower())
-            or re.match(r"[$%][A-Za-z_{(]|[{<*]|\.\.\.", password) is not None)
+    user, password = match.group(1).lower(), match.group(2)
+    return (password.lower() == user or re.search(
+        r"^(your[-_]?)?(password|passwd|pass|pwd)$|^(changeme|example)$|[$#%{]\{|[$%]\(|^[{<*]|^\.\.\."
+        r"|^\$\w*(pass|pwd|pw|secret|token)\w*$", password, re.I) is not None
+            or re.search(r"^\$[A-Z][A-Z0-9_]*$|^%[A-Z_]+%$|^%[sdv]", password) is not None)
 
 
 # Each pattern has a plain hint that must be present first, which keeps long histories fast.
@@ -51,24 +54,26 @@ SECRETS = [
     # The marker alone is common in code, so some key material has to follow it.
     ("private key", "PRIVATE KEY", re.compile(
         r"-{4,5} ?BEGIN (?:[A-Z0-9]{1,20} ){0,6}PRIVATE KEY(?: BLOCK)? ?-{4,5}"
-        r"(?:\\[nr]|[\s\"'+,]){1,40}(?:[A-Za-z][\w-]{1,30}:|[A-Za-z0-9+/=]{20})"), None),
+        r"(?:(?!-{4,5} ?END)[\s\S]){0,120}?(?:\b(?:Proc-Type|DEK-Info|Comment|Version|Subject):|[A-Za-z0-9+/=]{40})"),
+     None),
     ("private key", "PuTTY-User-Key-File-", re.compile(r"PuTTY-User-Key-File-\d+: "), None),
-    ("AWS access key", "A", re.compile(r"\b(?:AKIA|ASIA)[A-Z2-7]{16}\b"), fake_key),
-    ("GitHub token", "_", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})"), None),
-    ("GitLab token", "glpat-", re.compile(r"\bglpat-[\w-]{20,}"), None),
-    ("Slack token", "xox", re.compile(r"\bxox[abeoprs]-[A-Za-z0-9-]{20,}"), None),
-    ("Stripe live key", "k_live_", re.compile(r"\b[rs]k_live_[A-Za-z0-9]{20,}"), None),
-    ("Anthropic key", "sk-ant-", re.compile(r"\bsk-ant-[\w-]{24,}"), None),
-    ("OpenAI key", "sk-", re.compile(r"\bsk-(?:proj|svcacct|admin)-[\w-]{24,}"), None),
-    ("Google API key", "AIza", re.compile(r"\bAIza[\w-]{35}"), None),
-    ("npm token", "npm_", re.compile(r"\bnpm_[A-Za-z0-9]{36}\b"), None),
+    ("AWS access key", "A", re.compile(r"(?<![^\W_])(?:AKIA|ASIA)[A-Z2-7]{16}(?![^\W_])"), fake_key),
+    ("GitHub token", "_", re.compile(r"(?<![^\W_])(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})"), None),
+    ("GitLab token", "glpat-", re.compile(r"(?<![^\W_])glpat-[\w-]{20,}"), None),
+    ("Slack token", "xox", re.compile(r"(?<![^\W_])xox[abeoprs]-[A-Za-z0-9-]{20,}"), None),
+    ("Stripe live key", "k_live_", re.compile(r"(?<![^\W_])[rs]k_live_[A-Za-z0-9]{20,}"), None),
+    ("Anthropic key", "sk-ant-", re.compile(r"(?<![^\W_])sk-ant-[\w-]{24,}"), None),
+    ("OpenAI key", "sk-", re.compile(r"(?<![^\W_])sk-(?:proj|svcacct|admin)-[\w-]{24,}"), None),
+    ("Google API key", "AIza", re.compile(r"(?<![^\W_])AIza[\w-]{35}"), None),
+    ("npm token", "npm_", re.compile(r"(?<![^\W_])npm_[A-Za-z0-9]{36}(?![^\W_])"), None),
     ("password in a link", "://", re.compile(
         r"\b[a-z][a-z0-9+.-]{0,20}://([^\s:/@'\"<>]{0,100}):([^\s/@'\"<>]{3,200})@", re.I), fake_password),
 ]
-EMAIL = re.compile(r"(?<![/\w.+-])[\w.+-]{1,64}@(?:[\w-]{1,63}\.){1,8}[a-z]{2,24}\b", re.I)
+EMAIL = re.compile(r"(?<!//)(?<![\w.+-])[\w.+-]{1,64}@(?:[\w-]{1,63}\.){1,8}[a-z]{2,24}\b", re.I)
 FAKE_EMAIL = re.compile(r"@(?:[\w-]+\.)*example\.\w+$|\.(?:invalid|test|example|localhost)$|no-?reply|^git@", re.I)
-PHONE = re.compile(r"(?<![\w.+-])(?:1[ .-]?)?(?:\([2-9]\d\d\)[ .-]?|[2-9]\d\d[ .-])[2-9]\d\d[ .-]?\d{4}(?![\w-])"
-                   r"|(?<!\w)\+1[ .-]?\(?[2-9]\d\d\)?[ .-]?[2-9]\d\d[ .-]?\d{4}(?![\w-])")
+PHONE = re.compile(r"(?<![^\W_])(?<!\d[.-])(?<![.+])"
+                   r"(?:(?:1[ .-]?)?\([2-9]\d\d\)[ .-]?[2-9]\d\d[ .-]?\d{4}|(?:1[ .-])?[2-9]\d\d[ .-][2-9]\d\d[ .-]\d{4}"
+                   r"|\+1[ .-]?\(?[2-9]\d\d\)?[ .-]?[2-9]\d\d[ .-]?\d{4})(?![^\W_])(?!-\w)")
 HOME = re.compile(r"(?:/Users/|/home/|\b[A-Za-z]:[\\/]{1,2}[Uu][Ss][Ee][Rr][Ss][\\/]{1,2})(\w[\w.-]*)")
 FAKE_HOME = {"user", "username", "you", "yourname", "your-name", "me", "name", "example", "runner", "ubuntu",
              "vscode", "node", "app", "shared", "public", "default", "foo"}
@@ -84,17 +89,18 @@ class Problem(Exception):
     """The check could not run."""
 
 
-def run(args, feed=None, timeout=None):
+def run(args, feed=None, timeout=None, env=None):
     """Run a command. It never sees our own standard input, which may hold git's list of refs."""
     source = {"input": feed} if feed is not None else {"stdin": subprocess.DEVNULL}
     try:
-        return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, **source)
+        return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
+                              env=dict(os.environ, **env) if env else None, **source)
     except FileNotFoundError:
         raise Problem(args[0] + " is not installed")
 
 
-def git(*args, ok=False, feed=None):
-    done = run(["git", "--no-replace-objects", *args], feed)
+def git(*args, ok=False, feed=None, env=None):
+    done = run(["git", "--no-replace-objects", *args], feed, env=env)
     if done.returncode and not ok:
         raise Problem("git " + args[0] + ": " + done.stderr.decode(errors="replace").strip())
     return b"" if done.returncode else done.stdout
@@ -114,10 +120,15 @@ def push_remote():
         keys = ["branch." + branch + ".pushRemote", *keys, "branch." + branch + ".remote"]
     for key in keys:
         value = text_of(git("config", "--get", key, ok=True)).strip()
-        if value:
+        if value and value != ".":  # a branch can follow another branch in this same repository
             return value
     remotes = text_of(git("remote", ok=True)).split()
     return "origin" if "origin" in remotes else (remotes[0] if len(remotes) == 1 else None)
+
+
+def push_addresses(remote):
+    """A remote can push to several places at once."""
+    return text_of(git("remote", "get-url", "--push", "--all", remote, ok=True)).splitlines() or [remote]
 
 
 def hook_tips(lines):
@@ -140,32 +151,86 @@ def hook_tips(lines):
     return tips, known
 
 
-def ask_remote(remote, address=None):
-    """Object ids the remote says it has right now, or None if it did not answer.
+def ask_remote(address):
+    """{ref name: id} for what is at this address right now, or None if it did not answer.
 
     Remote-tracking branches are only a memory. They are wrong after a remote moves, and they
     describe the fetch address even when pushes go somewhere else.
     """
-    if not address:
-        address = text_of(git("remote", "get-url", "--push", remote, ok=True)).split("\n")[0] or remote
-    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
     try:
-        done = subprocess.run(["git", "ls-remote", "--", address], stdin=subprocess.DEVNULL, env=env,
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30)
+        # Git has already applied any address rewriting rules. If they would change it again, we
+        # would ask the wrong place.
+        if text_of(git("ls-remote", "--get-url", "--", address, ok=True)).rstrip("\n") != address:
+            return None
+        done = run(["git", "ls-remote", "--", address], timeout=15, env={"GIT_TERMINAL_PROMPT": "0"})
     except subprocess.TimeoutExpired:
         return None
     if done.returncode:
         return None
-    return {row.split(b"\t")[0].decode() for row in done.stdout.splitlines() if b"\t" in row}
+    rows = (row.partition(b"\t") for row in done.stdout.splitlines())
+    return {text_of(name): i.decode() for i, tab, name in rows if tab}
 
 
 def here(ids):
     """The ids this repository also has, with the kind of each object."""
     ids = sorted(ids)
-    out = git("cat-file", "--batch-check=%(objectname) %(objecttype)",
+    out = git("cat-file", "--batch-check=%(objectname) %(objecttype)", env={"GIT_NO_LAZY_FETCH": "1"},
               feed="".join(i + "\n" for i in ids).encode()) if ids else b""
     rows = (row.decode().split() for row in out.splitlines())
     return {row[0]: row[1] for row in rows if len(row) == 2 and row[1] in ("commit", "tag", "tree", "blob")}
+
+
+def shared_history(remote, address, answer, tips, have):
+    """Commits that are inside branches the remote has moved forward since the last fetch.
+
+    Someone else pushed, so the newest ids there mean nothing here yet. Get them into a temporary
+    folder, find where the two histories meet, and leave this repository as it was.
+    """
+    prefix = "refs/remotes/" + remote + "/"
+    seen = {name[len(prefix):]: i for i, _, name in refs(prefix)}
+    ahead = [name for name in seen if answer.get("refs/heads/" + name) not in (None, *have)]
+    heads = [i for i, kind in here(tips).items() if kind == "commit"]
+    if not ahead or not heads:
+        return set()
+
+    def count(limits):
+        lines = heads + ["^" + i for i, kind in here(limits).items() if kind in ("commit", "tag")]
+        return int(git("rev-list", "--count", "--stdin", feed="".join(x + "\n" for x in lines).encode()))
+
+    if count(have) == count(set(have) | set(seen.values())):
+        return set()  # the remote's newer commits would not change the answer
+    found, objects = set(), os.path.abspath(text_of(git("rev-parse", "--git-path", "objects")).rstrip("\n"))
+    with tempfile.TemporaryDirectory() as folder:
+        older = os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        env = {"GIT_OBJECT_DIRECTORY": folder, "GIT_TERMINAL_PROMPT": "0",
+               "GIT_ALTERNATE_OBJECT_DIRECTORIES": objects + (os.pathsep + older if older else "")}
+        try:
+            done = run(["git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "fetch.writeCommitGraph=false",
+                        "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--",
+                        address, *["refs/heads/" + name for name in ahead]], timeout=60, env=env)
+        except subprocess.TimeoutExpired:
+            return set()
+        if done.returncode:
+            return set()
+        for head in heads:
+            for name in ahead:
+                found.update(git("merge-base", "--all", head, answer["refs/heads/" + name], ok=True,
+                                 env=env).decode().split())
+    return found
+
+
+def already_there(remote, addresses, tips):
+    """Ids that every address already has, or None if one of them did not answer."""
+    known = None
+    for address in addresses:
+        answer = ask_remote(address)
+        if answer is None:
+            return None
+        ids = set(answer.values())
+        if len(addresses) == 1:
+            ids |= shared_history(remote, address, answer, tips, set(here(ids)))
+        known = ids if known is None else known & ids
+    return known
 
 
 def commits(revs):
@@ -192,24 +257,25 @@ def commits(revs):
         yield commit, files
 
 
-PERSON = re.compile(r"^ ?(?:author|committer|tagger) (.*?) ?<([^>\n]*)>", re.M)
+PERSON = re.compile(r"^ ?(?:author|committer|tagger) (.*?) ?<([^>\n]*)> -?\d+ [+-]\d+$", re.M)
 TRAILER = re.compile(r"^[A-Za-z-]+-by: *(.*?) *<([^>\n]*)>.*$", re.M)
 SIGNATURE = re.compile(r"-----BEGIN (PGP SIGNATURE|SSH SIGNATURE|SIGNED MESSAGE)-----.*?-----END \1-----", re.S)
 
 
 def open_note(raw):
     """Split a raw commit or tag into (people, everything else as text)."""
-    head, gap, message = raw.partition(b"\n\n")
-    encoding = re.search(rb"^encoding (\S+)$", head, re.M)
-    try:
-        text = raw.decode(encoding.group(1).decode() if encoding else "utf-8")
-    except (LookupError, UnicodeDecodeError):
-        text = raw.decode("latin-1")
-    # A merge of a signed tag keeps a copy of that tag here, so read every header.
+    encoding = re.search(rb"^encoding (\S+)$", raw.partition(b"\n\n")[0], re.M)
+    text = ""
+    for name in (encoding.group(1).decode("latin-1") if encoding else "utf-8", "utf-8", "latin-1"):
+        try:
+            text = raw.decode(name)
+        except (LookupError, UnicodeDecodeError):
+            continue
+        if text.startswith(("tree ", "object ")):
+            break
+    # A merge of a signed tag keeps a copy of that tag in the headers, so read those too.
     head, gap, message = text.partition("\n\n")
-    people = PERSON.findall(head)
-    head = re.sub(r"(?m)^ ?(tree|parent|object|type|encoding|author|committer|tagger) .*$", "", head)
-    return people + TRAILER.findall(message), SIGNATURE.sub("", head + gap + message)
+    return PERSON.findall(head) + TRAILER.findall(message), PERSON.sub("", head) + gap + message
 
 
 class Blobs:
@@ -263,10 +329,9 @@ def has_location(data):
     """
     for mark, order in ((b"II*\0", "little"), (b"MM\0*", "big")):
         start = data.find(mark)
-        for _ in range(200):  # a real photo has a few of these at most
-            if start < 0:
-                break
-            if exif_location(data, start, order):
+        budget = [200000]  # rows to read, so that a crafted file cannot keep us here for hours
+        while start >= 0 and budget[0] > 0:
+            if exif_location(data, start, order, budget):
                 return True
             start = data.find(mark, start + 1)
     # Some editors store the location as XMP text instead. All zeros means it was wiped.
@@ -290,14 +355,14 @@ def unpack_png_text(data):
                 packed, rest = True, rest[1:]
             if packed:
                 try:
-                    found.append(zlib.decompressobj().decompress(rest, BIG))
+                    found.append(zlib.decompressobj().decompress(rest, max(1, BIG - sum(map(len, found)))))
                 except zlib.error:
                     pass
         at += 12 + size
     return b"\n".join(found)
 
 
-def exif_location(data, start, order):
+def exif_location(data, start, order, budget):
     def number(at, size):
         return int.from_bytes(data[at:at + size], order)
 
@@ -306,6 +371,7 @@ def exif_location(data, start, order):
         count = number(at, 2)
         if offset < 8 or count > 256 or at + 2 + 12 * count > len(data):
             return
+        budget[0] -= count
         for row in range(at + 2, at + 2 + 12 * count, 12):
             yield number(row, 2), number(row + 2, 2), number(row + 4, 4), number(row + 8, 4)
 
@@ -324,18 +390,23 @@ class Words:
 
     def __init__(self, words):
         # "Project Falcon" also finds project-falcon, project_falcon, ProjectFalcon and a line break between.
-        forms = [r"[\s_.-]{0,20}".join(re.escape(part) for part in re.split(r"[\s_.-]+", word) if part)
-                 for word in sorted(words, key=len, reverse=True)]
-        self.pattern = re.compile("|".join(form for form in forms if form), re.I)
+        self.patterns = [re.compile(r"[\s_.-]{0,20}".join(re.escape(part) for part in re.split(r"[\s_.-]+", word)
+                                                          if part), re.I)
+                         for word in sorted(words, key=len, reverse=True)]
 
     def find(self, text):
-        for match in self.pattern.finditer(text):
-            a, b = match.span()
-            # Not inside a longer word, but AcmeCorp, acme_2 and Acme2 all count.
-            before = a == 0 or not text[a - 1].isalpha() or text[a - 1].islower() and text[a].isupper()
-            after = b == len(text) or not text[b].isalpha() or text[b - 1].islower() and text[b].isupper()
-            if a < b and before and after:
-                yield match
+        """Yield (start, end). Not inside a longer word, but AcmeCorp, acme_2 and Acme2 all count."""
+        def letter(at):  # Japanese and similar scripts have no spaces, so only cased letters join up
+            return 0 <= at < len(text) and text[at].lower() != text[at].upper()
+
+        for pattern in self.patterns:
+            for match in pattern.finditer(text):
+                a, b = match.span()
+                before = not letter(a - 1) or not letter(a) or text[a - 1].islower() and text[a].isupper()
+                after = (not letter(b) or not letter(b - 1) or text[b - 1].islower() and text[b].isupper()
+                         or text[b].isupper() and letter(b + 1) and text[b + 1].islower())
+                if before and after:
+                    yield a, b
 
 
 def plain(text):
@@ -399,9 +470,10 @@ def check_text(text, words):
                 if not (is_fake and is_fake(match)):
                     yield STOP, "secret", line(match), "looks like a real " + label
                     break
-    match = next(words.find(plain(text)), None) if words else None
-    if match:
-        yield STOP, "private-word", line(match), "contains one of your private words"
+    spelled = plain(text) if words else ""
+    for start, _ in words.find(spelled) if words else ():
+        yield STOP, "private-word", spelled.count("\n", 0, start) + 1, "contains one of your private words"
+        break
     for rule, label, hint, pattern, is_fake in (
             ("email", "email address", "@", EMAIL, lambda m: FAKE_EMAIL.search(m.group())),
             ("phone", "phone number", "", PHONE, fake_phone),
@@ -413,11 +485,11 @@ def check_text(text, words):
 
 
 def decode(data):
-    """File contents as text, or None for a binary file."""
+    """The ways to read a file as text. Empty for a binary file."""
     for mark, encoding in ((b"\xff\xfe\0\0", "utf-32"), (b"\0\0\xfe\xff", "utf-32"),
                            (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16")):
         if data.startswith(mark):
-            return data.decode(encoding, "replace")
+            return [data.decode(encoding, "replace")]
     start = data[:8000]
     if b"\0" in start:
         # Western text in UTF-16 or UTF-32 has its zero bytes in a regular pattern.
@@ -425,18 +497,21 @@ def decode(data):
         for encoding, want in (("utf-16-le", (0, 1, 0, 1)), ("utf-16-be", (1, 0, 1, 0)),
                                ("utf-32-le", (0, 1, 1, 1)), ("utf-32-be", (1, 1, 1, 0))):
             if all(lane > 0.7 if zero else lane < 0.1 for lane, zero in zip(lanes, want)):
-                return data.decode(encoding, "replace")
-        return None
+                return [data.decode(encoding, "replace")]
+        return []
     try:
-        return data.decode("utf-8")
+        return [data.decode("utf-8")]
     except UnicodeDecodeError:
-        return data.decode("latin-1")
+        # Either an older encoding, or UTF-8 with a damaged spot. Try both.
+        return [data.decode("utf-8", "replace"), data.decode("latin-1")]
 
 
 def is_harmless(path, data):
     """Some files share an ending with private ones."""
     if re.search(r"\.key$", path, re.I) and data[:2] == b"PK":
         return True  # a Keynote presentation, which is reported as a document
+    if re.search(r"\.msg$", path, re.I) and data[:4] != b"\xd0\xcf\x11\xe0":
+        return True  # not an Outlook message; robotics projects use this ending for plain text
     return (re.search(r"\.(pem|key)$", path, re.I) is not None and b"PRIVATE KEY" not in data
             and re.search(rb"-----BEGIN (?:TRUSTED )?(?:CERTIFICATE|PUBLIC KEY|RSA PUBLIC KEY)", data) is not None)
 
@@ -467,14 +542,13 @@ def check_file(mode, blob, path, blobs, words, big_ok):
         return
     if private and not is_harmless(path, data):
         yield STOP, "private-file", 0, "this kind of file usually holds keys or personal data"
-    elif data[:1] == b"\x30" and b"\x02\x01\x00" in data[2:7] and re.search(r"\.(der|key)$", path, re.I):
+    elif data[:1] == b"\x30" and (b"\x02\x01\x00" in data[2:7] or b"\x02\x01\x01\x04" in data[2:8]) and re.search(r"\.(der|key)$", path, re.I):
         yield STOP, "secret", 0, "looks like a real private key"
     if DATA_FILE.search(path) or private and data[:2] == b"PK":
         yield LOOK, "data-file", 0, "document or data export, open it and check"
     if is_photo(data) and has_location(data):
         yield STOP, "photo-location", 0, "photo contains the GPS location where it was taken"
-    text = decode(data)
-    if text is not None:
+    for text in decode(data):
         yield from check_text(text, words)
 
 
@@ -492,8 +566,11 @@ def show(text, words):
         text = pattern.sub("***", text) if hint in text else text
     text = EMAIL.sub(lambda m: mask(m.group()), text)
     text = PHONE.sub(lambda m: m.group() if fake_phone(m) else "***", text)
-    for match in reversed(list(words.find(text)) if words else []):
-        text = text[:match.start()] + "***" + text[match.end():]
+    for _ in range(len(text) if words else 0):
+        spot = next(words.find(text), None)
+        if not spot:
+            break
+        text = text[:spot[0]] + "***" + text[spot[1]:]
     return "".join(c if c.isprintable() else c.encode("unicode_escape", "surrogatepass").decode() for c in text)
 
 
@@ -529,11 +606,12 @@ class Check:
             for level, rule, line, reason in check_text(name + "\n" + email, self.words):
                 if level == STOP:
                     self.add(level, rule, "(commit author)", 0, "name or email " + reason, blob)
-        for level, rule, line, reason in check_text(text, self.words):
+        unsigned = SIGNATURE.sub("", text)  # random letters in a signature can look like a word
+        for level, rule, line, reason in [*check_text(text, None), *check_text(unsigned, self.words)]:
             if level == STOP:
                 self.add(level, rule, place, 0, reason, blob)
         # Sign-off and co-author lines are listed as people instead.
-        for level, rule, line, reason in check_text(TRAILER.sub("", text), self.words):
+        for level, rule, line, reason in check_text(TRAILER.sub("", unsigned), None):
             if level == LOOK:
                 self.add(level, rule, place, 0, reason, blob)
 
@@ -705,7 +783,8 @@ def main(argv=None):
             tips, known = hook_tips(sys.stdin.buffer)
             remote = args.hook[0]
             # If the remote does not answer, check everything rather than trust an old memory of it.
-            known |= (ask_remote(*args.hook[:2]) or set()) if tips else set()
+            known |= (already_there(remote, args.hook[1:2] or push_addresses(remote), {i for i, _ in tips})
+                      or set()) if tips else set()
         elif args.all:
             if git("rev-parse", "--is-shallow-repository").strip() == b"true":
                 raise Problem("this copy does not have the full history. Run `git fetch --unshallow` first.")
@@ -717,7 +796,7 @@ def main(argv=None):
             if tips and git("config", "--type=bool", "--get", "push.followTags", ok=True).strip() == b"true":
                 tips += [(i, name) for i, kind, name in refs("--merged=HEAD", "refs/tags") if kind == b"tag"]
             remote = args.remote or push_remote()
-            answer = ask_remote(remote) if remote and tips else set()
+            answer = already_there(remote, push_addresses(remote), {i for i, _ in tips}) if remote and tips else set()
             if answer is None:
                 print("Could not reach %s, so this uses what your computer last saw there." % hide(remote, words))
                 moved = git("config", "--get-all", "remote." + remote + ".pushurl", ok=True)

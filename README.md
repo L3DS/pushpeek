@@ -132,9 +132,10 @@ printf '%s\n' "$refs" | git lfs pre-push "$@"
 - Passwords in links are missed if they are under three characters, contain a `/`, or look like a placeholder such as `password` or `changeme`.
 - Phone numbers need some punctuation or a `+1`. Ten digits in a row look too much like an ID.
 - It does not read inside zip files, PDFs, Office documents or other binary files. It lists documents so you can open them.
-- Photo locations are not checked in videos, in BigTIFF files, or in photos that a PDF or zip file contains.
+- Photo locations are not checked in videos, in BigTIFF files, in some older PNG layouts, or in photos that a PDF or zip file contains.
 - It checks commits. It does not check uncommitted files, issues, pull requests or wikis.
-- It asks the remote which commits it already has. If the remote does not answer, the hook checks everything, and a plain `pushpeek` uses what your computer last saw and tells you so.
+- It asks the remote which commits it already has, so it needs the same access as a push. If someone else pushed first, it downloads their new commits to a temporary folder to compare, then deletes them. If the remote does not answer within 15 seconds, the hook checks everything, and a plain `pushpeek` uses what your computer last saw and tells you so.
+- `--all` can only read what this copy has. A clone of a single branch does not have the others.
 - A plain `pushpeek` checks the current branch. If you push several branches at once, use the hook or `--all`.
 - On Windows it has only been run by the automated tests, which also cover macOS and Linux.
 

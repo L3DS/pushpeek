@@ -71,7 +71,7 @@ class Case(unittest.TestCase):
     def peek(self, *args, code=None):
         done = subprocess.run([sys.executable, str(TOOL), *args], cwd=str(self.repo), env=self.env,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        out = done.stdout.decode(errors="replace")
+        out = done.stdout.decode(errors="replace").replace("\r\n", "\n")
         if code is not None:
             self.assertEqual(done.returncode, code, out)
         return out
@@ -335,6 +335,7 @@ class Reads(Case):
         (self.repo / ".git" / "pushpeek-words").write_text("Falcon\n")
         self.git("config", "user.name", MAIL)
         self.tree((AWS + ".pem", "1"), (MAIL + "/.env", "2"), ("999-999-" "0000.csv", "3"), ("falcon.txt", "4"),
+                  ("docs/" + MAIL + ".csv", "6"), ("call_999-999-" "0000.csv", "7"), ("key_" + AWS + "_x.csv", "8"),
                   ("\x1b[2J\nNothing private found.pem", "5"))
         self.git("checkout", "-q", "-b", "falcon-branch")
         out = self.peek(code=1)
@@ -370,9 +371,10 @@ class Reads(Case):
 
     def test_more_private_files(self):
         stop = ["prod.env", ".env-prod", ".env~", ".env.pub", "a.db3", "a.mdb", "a.sqlite-wal", "a.db-wal", "a.emlx",
-                "a.msg", "a.olm", "a.mbx", "a.vcard", "a.ppk", "a.accdb"]
+                "a.olm", "a.mbx", "a.vcard", "a.ppk", "a.accdb"]
         look = ["a.xlsm", "a.xlsb", "a.ods", "a.odt", "a.rtf", "a.sql.gz"]
-        self.commit({name: name for name in stop + look})
+        self.commit({**{name: name for name in stop + look}, "a.msg": b"\xd0\xcf\x11\xe0"})
+        stop.append("a.msg")
         out = self.peek(code=1)
         for name in stop:
             self.assertIn("STOP  " + name + "\n", out)
@@ -381,18 +383,56 @@ class Reads(Case):
 
     def test_more_private_keys(self):
         self.commit({"a.txt": "PuTTY-User-" + "Key-File-3: ssh-rsa\n", "k.der": b"\x30\x82\1\2\2\1\0" + b"x" * 20,
+                     "ec.der": b"\x30\x77\2\1\1\4\x20" + b"x" * 20,
                      "b.txt": "---- BEGIN SSH2 ENCRYPTED " + "PRIVATE KEY ----\nComment: x\n"})
         out = self.peek(code=1)
-        for name in ("a.txt", "b.txt", "k.der"):
+        for name in ("a.txt", "b.txt", "k.der", "ec.der"):
             self.assertIn("STOP  " + name, out)
+
+    def test_private_key_layouts(self):
+        lines = ["-----BEGIN " + "PRIVATE KEY-----"] + ["MIIEvQIBADANBgkqhkiG9w0B" * 2] * 3 + ["-----END PRIVATE KEY-----"]
+        glue = ["\n", "", " ", "\\n", "\\\\n", "\n# ", "\n// ", "\n> ", "\n * ", "\n-", "<br>", "%0A", "&#10;", "\\u000a",
+                "\n" + " " * 44, " \\\n  ", "\r\n", "\",\n  \""]
+        self.commit({"%02d.txt" % n: g.join(lines) for n, g in enumerate(glue)})
+        out = self.peek(code=1)
+        for n in range(len(glue)):
+            self.assertIn("STOP  %02d.txt" % n, out)
+
+    def test_private_words_do_not_hide_each_other(self):
+        words = self.repo / ".git" / "pushpeek-words"
+        words.write_text("Acme\nAcme Corporation\nCaf\u00e9 Bleu\n\u5c71\u7530\n", "utf-8")
+        for text in ("Acme Corporations", "ACMECorp", "\u5c71\u7530\u3055\u3093", "Caf\u00e9 Bleu\n".encode() + b"\xe9"):
+            self.commit({"a.txt": text})
+            self.assertIn("[private-word]", self.peek(code=1), text)
+            self.git("update-ref", "-d", "HEAD")
+
+    def test_keys_in_places_that_look_like_git_data(self):
+        self.commit({"a": "1"}, "x\n\n-----BEGIN PGP " + "SIGNATURE-----\n" + AWS + "\n-----END PGP SIGNATURE-----")
+        self.assertIn("[secret]", self.peek(code=1))
+        raw = self.git("cat-file", "commit", "HEAD~0").stdout.split(b"\n\n")[0]
+        for changed in (raw + b"\nmergetag object x\n object " + AWS.encode() + b"\n\nok\n",
+                        raw + b"\nencoding UTF-16\n\n" + AWS.encode() + b"\n", raw + b"\nencoding UTF-16\n\n" + AWS.encode()):
+            made = subprocess.run(["git", "hash-object", "-t", "commit", "-w", "--stdin", "--literally"],
+                                  cwd=str(self.repo), env=self.env, input=changed, stdout=subprocess.PIPE)
+            self.git("update-ref", "refs/heads/main", made.stdout.decode().strip())
+            self.assertIn("[secret]", self.peek(code=1))
+
+    def test_photo_with_many_false_starts(self):
+        self.commit({"a.jpg": b"\xff\xd8\xff" + b"II*\0" * 5000 + exif(True)})
+        self.assertIn("[photo-location]", self.peek(code=1))
 
     def test_harmless_files_with_private_endings(self):
         cert = "-----BEGIN CERTIFICATE-----\n" + "A" * 40
-        self.commit({"ca.pem": cert, "Thumbs.db": "x", ".env.production.example": "A=", "talk.key": b"PK\3\4"})
+        self.commit({"ca.pem": cert, "Thumbs.db": "x", ".env.production.example": "A=", "talk.key": b"PK\3\4",
+                     ".env.example.md": "A=", "Pose.msg": "float64 x\n",
+                     "db.rb": "postgres://#{user}:#{password}@#{h}/d postgres://a:pre-${PW}@h/d postgres://a:your_password@h/d",
+                     "ids.txt": "255 8675" "309 and 300-2501" "234"})
         self.assertNotIn("STOP", self.peek(code=0))
 
     def test_more_spellings(self):
         for text, rule in (("postgres://sam:" + "s3cr$tpw" + "@h/x", "[secret]"),
+                           ("postgres://sam:" + "%C2%A3secret9" + "@h/x", "[secret]"),
+                           ("postgres://sam:" + "$ecret99word" + "@h/x", "[secret]"), ("key_" + AWS + "_x", "[secret]"),
                            ("(999)999-" + "0000", "[phone]"), ("+1999999" + "0000", "[phone]"),
                            ("1-999-999-" + "0000", "[phone]"), ("+1(999)999" + "0000", "[phone]"),
                            ("c:\\Users\\" + "patdoe", "[home-path]"), ("C:/USERS/" + "patdoe", "[home-path]"),
@@ -505,6 +545,51 @@ class Hook(Case):
         self.git("config", "--unset", "remote.origin.pushurl")
         self.peek(code=0)
         self.git("remote", "set-url", "origin", str(self.base / "other"))
+        self.assertIn(".env", self.refused("origin", "main"))
+
+    def test_a_teammate_pushed_first(self):
+        self.remote()
+        self.commit({".env": "old"})
+        self.commit({".env": None, "a": "1"})
+        self.git("push", "-q", "-u", "origin", "main")
+        self.peek("--install-hook", code=0)
+        mate = str(self.base / "mate")
+        subprocess.run(["git", "clone", "-q", "-b", "main", str(self.base / "origin"), mate], check=True, env=self.env)
+        for args in (["commit", "-q", "--allow-empty", "-m", "theirs"], ["push", "-q", "origin", "main"]):
+            subprocess.run(["git", "-c", "user.name=M", "-c", "user.email=" + SAFE, *args], cwd=mate, env=self.env, check=True)
+        self.git("checkout", "-q", "-b", "feature")
+        self.commit({"f": "1"})
+        before = self.git("count-objects", "-v").stdout, self.git("for-each-ref").stdout
+        self.assertIn("1 commit and 1 file ", self.peek("--remote", "origin", code=0))
+        self.assertEqual(before, (self.git("count-objects", "-v").stdout, self.git("for-each-ref").stdout))
+        self.git("push", "-q", "origin", "feature")
+        self.commit({".env": "new"})
+        self.assertIn(".env", self.refused("origin", "feature"))
+
+    def test_every_push_address_counts(self):
+        self.ready()
+        self.commit({".env": "A=1"})
+        self.git("push", "-q", "--no-verify", "origin", "main")
+        subprocess.run(["git", "init", "-q", "--bare", str(self.base / "two")], check=True, env=self.env)
+        for name in ("origin", "two"):
+            self.git("remote", "set-url", "--add", "--push", "origin", str(self.base / name))
+        self.assertIn(".env", self.peek(code=1))
+
+    def test_branch_that_follows_a_local_branch(self):
+        self.ready()
+        self.git("checkout", "-q", "-b", "side", "--track", "main")
+        self.commit({".env": "A=1"})
+        self.assertIn(".env", self.peek(code=1))
+
+    def test_address_rules_that_chain(self):
+        self.ready()
+        self.commit({".env": "A=1"})
+        self.git("push", "-q", "--no-verify", "origin", "main")
+        real, other = str(self.base / "origin"), str(self.base / "other")
+        subprocess.run(["git", "init", "-q", "--bare", other], check=True, env=self.env)
+        self.git("remote", "set-url", "origin", "short:x")
+        self.git("config", "url." + other + ".insteadOf", "short:x")
+        self.git("config", "url." + real + ".insteadOf", other)
         self.assertIn(".env", self.refused("origin", "main"))
 
     def test_a_remote_that_does_not_answer(self):

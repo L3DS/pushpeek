@@ -2,13 +2,14 @@
 
 ## 0.1.1 - 2026-12-25
 
-An independent tester tried to get made-up private data past 0.1.0 and the code after it. Update if you use the hook.
+An independent tester tried to get made-up private data past 0.1.0 and the code after it.
+**If you use the 0.1.0 hook, replace it:** delete `.git/hooks/pre-push` and run `pushpeek --install-hook` again. If you added the line to your own hook, change `"$1"` to `"$@"`.
 
 Pushes that skipped the check:
 
 - Pushing from an expression with a space in it, or a branch name with a full-width space.
 - A control character in one file name hid other files in the same commit.
-- A separate push address, or a remote that had moved, made unsent commits look sent. pushpeek now asks the remote.
+- A separate push address, or a remote that had moved, made unsent commits look sent. pushpeek now asks every address it would push to.
 - Tags on a file or folder, text after "Reviewed-by:", signed tag text inside merges, and other unusual parts of a commit.
 - An empty `core.hooksPath` made `--install-hook` install a hook that never ran.
 
