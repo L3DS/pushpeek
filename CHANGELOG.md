@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.2.0 - 2026-12-26
+
+- Check names and contents inside ZIP archives and Office documents without extracting files to disk.
+- Read common PDF text, compressed streams and author details. Flag unreadable files, encrypted content and scans without readable text.
+- Stream MP4 and MOV tags, including locations after large media blocks.
+- Recognize international phone numbers and reduce false alarms on asset names, Git addresses, version numbers and explicit password placeholders.
+- Run `pushpeek --install-hook` again with your usual flags to update an installed hook.
 - Added `./check`, which runs what CI runs, and rules for coding agents in `AGENTS.md`.
 
 ## 0.1.1 - 2026-12-25
