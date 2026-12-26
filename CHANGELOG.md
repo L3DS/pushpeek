@@ -1,6 +1,32 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 - 2026-12-25
+
+An independent tester tried to get made-up private data past 0.1.0 and the code after it. Update if you use the hook.
+
+Pushes that skipped the check:
+
+- Pushing from an expression with a space in it, or a branch name with a full-width space.
+- A control character in one file name hid other files in the same commit.
+- A separate push address, or a remote that had moved, made unsent commits look sent. pushpeek now asks the remote.
+- Tags on a file or folder, text after "Reviewed-by:", signed tag text inside merges, and other unusual parts of a commit.
+- An empty `core.hooksPath` made `--install-hook` install a hook that never ran.
+
+Found now, missed before:
+
+- Private words in more spellings, in branch, tag and link names, and in Latin-1 text. Keys in file, branch and tag names.
+- Notes in `--all`. A copy without full history is now refused instead of passed.
+- More private file types, private key formats, phone number styles, home folder paths and text encodings.
+
+Other fixes:
+
+- Private values and control codes in names and remote addresses are hidden when printed.
+- Fewer false stops: wiped photo locations, certificates, Amazon's sample key, placeholder passwords, Keynote files and `Thumbs.db`.
+- Two kinds of crafted file no longer hang the check.
+- `--strict` and `--gitleaks` are kept when used with `--install-hook`.
+- The hook keeps working after the project folder moves, and in bare repositories.
+
+New:
 
 - Finds GPS locations in HEIC, PNG, WebP and TIFF photos, not only JPEG, and in XMP text.
 - Does not stop on a photo whose location was wiped to zeros.

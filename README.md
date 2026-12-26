@@ -6,7 +6,7 @@
 
 You are about to push, or to turn a private repository public. Is there a `.env` in there from three weeks ago? A customer list? A photo that says where you live?
 
-pushpeek reads the exact commits that would be sent, including files you added and later deleted, and tells you in plain words. It is one Python file with no dependencies. Nothing is uploaded, and it never prints a key, phone number or address it finds.
+pushpeek reads the exact commits that would be sent, including files you added and later deleted, and tells you in plain words. It is one Python file with no dependencies. Nothing is uploaded. When it finds a key, phone number or email address, it says where and hides the value.
 
 ## Who it is for
 
@@ -46,7 +46,7 @@ uv tool install git+https://github.com/L3DS/pushpeek.git
 | Command | What it does |
 | --- | --- |
 | `pushpeek` | Checks the commits your next push of this branch would send |
-| `pushpeek --all` | Checks every commit, branch and tag. **Run this before making a repository public** |
+| `pushpeek --all` | Checks every commit, branch, tag and note in this copy. **Run this before making a repository public** |
 | `pushpeek --install-hook` | Checks automatically before every push in this repository |
 | `pushpeek --strict` | Also stops on the "look" items |
 | `pushpeek --remote NAME` | Compares with a different remote |
@@ -54,14 +54,14 @@ uv tool install git+https://github.com/L3DS/pushpeek.git
 
 The exit code is 0 when nothing needs stopping, 1 for a stop, and 2 if the check could not run.
 
-`--install-hook` copies pushpeek into `.git/hooks`. It will not replace a hook you already have (see [below](#you-already-have-a-pre-push-hook)). To remove it, delete `.git/hooks/pre-push`. To skip it once, use `git push --no-verify`.
+`--install-hook` copies pushpeek into `.git/hooks`. Add `--strict` or `--gitleaks` to the same command if you want the hook to use them. It will not replace a hook you already have (see [below](#you-already-have-a-pre-push-hook)). To remove it, delete `.git/hooks/pre-push`. To skip it once, use `git push --no-verify`.
 
 ## What it checks
 
 | | Finds | Rule name |
 | --- | --- | --- |
-| **STOP** | `.env` files, private keys, keychains, databases, mailboxes, contact cards | `private-file` |
-| **STOP** | Common API keys and tokens, and passwords inside links | `secret` |
+| **STOP** | Files that usually hold private things, by name: `.env` files, private keys, keychains, databases, mailboxes, contact cards | `private-file` |
+| **STOP** | Private keys, common API keys and tokens, and passwords inside links | `secret` |
 | **STOP** | Photos that contain a GPS location: JPEG, HEIC, PNG, WebP and TIFF | `photo-location` |
 | **STOP** | Your own private words, such as a client name | `private-word` |
 | **STOP** | Files over 5 MB | `big-file` |
@@ -70,11 +70,11 @@ The exit code is 0 when nothing needs stopping, 1 for a stop, and 2 if the check
 | **LOOK** | Paths that contain your user name, such as a home folder | `home-path` |
 | **LOOK** | Links to files outside the repository | `outside-link` |
 
-It searches commit and tag messages too. It also lists the names and emails attached to the commits, with the emails partly hidden, because Git publishes those as well.
+It searches commit and tag messages, file names, and branch and tag names too. It also lists the names and emails attached to the commits, with the emails partly hidden, because Git publishes those as well.
 
 ### Add your own private words
 
-Put one word or phrase per line in `~/.config/pushpeek/words` to use it everywhere, or in `.git/pushpeek-words` for one repository. Git never pushes either file.
+Put one word or phrase per line in `~/.config/pushpeek/words` to use it everywhere, or in `.git/pushpeek-words` for one repository. Git never pushes either file. Capital letters do not matter, and `Project Falcon` also finds `project-falcon` and `ProjectFalcon`. A line that starts with `#` and a space is a comment.
 
 ```text
 Project Falcon
@@ -112,27 +112,30 @@ Then run `pushpeek` again before you push.
 
 ## You already have a pre-push hook
 
-Install the `pushpeek` command, then put this line above everything else in your hook:
+Install the `pushpeek` command. If your hook is a shell script, put this line just below its first line:
 
 ```sh
-pushpeek --hook "$1" || exit 1
+pushpeek --hook "$@" || exit 1
 ```
 
 Git gives the hook a list of what is being pushed, and it can only be read once. If another command needs it too, as `git lfs pre-push` does, save it first:
 
 ```sh
 refs=$(cat)
-printf '%s\n' "$refs" | pushpeek --hook "$1" || exit 1
+printf '%s\n' "$refs" | pushpeek --hook "$@" || exit 1
 printf '%s\n' "$refs" | git lfs pre-push "$@"
 ```
 
 ## Limits
 
-- A clean result is not proof. It finds common patterns, not every secret. An unusual password in a normal file will get past it.
+- A clean result is not proof. It finds common patterns, not every secret. An unusual password in a normal file will get past it, and so will AWS secret keys, older OpenAI keys and Slack webhook links.
+- Passwords in links are missed if they are under three characters, contain a `/`, or look like a placeholder such as `password` or `changeme`.
+- Phone numbers need some punctuation or a `+1`. Ten digits in a row look too much like an ID.
 - It does not read inside zip files, PDFs, Office documents or other binary files. It lists documents so you can open them.
-- Photo locations are not checked in videos, or in photos that a PDF or zip file contains.
+- Photo locations are not checked in videos, in BigTIFF files, or in photos that a PDF or zip file contains.
 - It checks commits. It does not check uncommitted files, issues, pull requests or wikis.
-- "Already sent" means what your computer last saw on the remote. Run `git fetch` first if you are not sure.
+- It asks the remote which commits it already has. If the remote does not answer, the hook checks everything, and a plain `pushpeek` uses what your computer last saw and tells you so.
+- A plain `pushpeek` checks the current branch. If you push several branches at once, use the hook or `--all`.
 - On Windows it has only been run by the automated tests, which also cover macOS and Linux.
 
 ## Other good tools

@@ -11,62 +11,90 @@ Exit codes: 0 nothing to stop, 1 stop, 2 the check could not run.
 import argparse
 import fnmatch
 import os
+import posixpath
 import re
 import shutil
 import subprocess
 import sys
+import unicodedata
+import zlib
 from pathlib import Path
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 BIG = 5 * 1024 * 1024
 STOP, LOOK = "STOP", "LOOK"
 
 PRIVATE_FILE = re.compile(
-    r"(^|/)(\.env(\.[^/]+)?|\.envrc|\.dev\.vars|\.netrc|\.pgpass|\.htpasswd|id_(rsa|dsa|ecdsa|ed25519)"
+    r"(^|/)([^/]*\.env|\.env[.~_-][^/]*|\.envrc|\.dev\.vars|\.netrc|\.pgpass|\.htpasswd|id_(rsa|dsa|ecdsa|ed25519)"
     r"|credentials[^/]*\.json|client_secret[^/]*\.json|service[-_]account[^/]*\.json)$"
-    r"|\.(pem|key|p12|pfx|jks|keystore|kdbx|keychain(-db)?)$"
-    r"|\.(sqlite3?|db|dump|mbox|pst|eml|vcf)$", re.I)
-SAFE_FILE = re.compile(r"(^|/)\.env\.(example|sample|template|dist)$|\.pub$", re.I)
-DATA_FILE = re.compile(r"\.(csv|tsv|xlsx?|numbers|docx?|pages|pdf|pptx?|ics|sql|bak|har)$", re.I)
+    r"|\.(pem|key|ppk|p12|pfx|jks|keystore|kdbx|keychain(-db)?)$"
+    r"|\.(sqlite3?|db3?)(-(wal|shm|journal))?$|\.(mdb|accdb|dump|mbox|mbx|pst|olm|msg|emlx?|vcf|vcard)$", re.I)
+SAFE_FILE = re.compile(r"(^|/)[^/]*\.env[^/]*[._-](example|sample|template|dist)$|(^|/)thumbs\.db$", re.I)
+DATA_FILE = re.compile(
+    r"\.(csv|tsv|xls[xmb]?|ods|numbers|doc[xm]?|odt|rtf|pages|pdf|ppt[xm]?|odp|ics|sql|bak|har)(\.(gz|bz2|xz|zst|zip))?$",
+    re.I)
+
+
+def fake_key(match):
+    return match.group().endswith("EXAMPLE")  # the key in Amazon's own documentation
+
+
+def fake_password(match):
+    user, password = match.group(1), match.group(2)
+    return (password.lower() in ("password", "pass", "passwd", "pwd", "changeme", "example", user.lower())
+            or re.match(r"[$%][A-Za-z_{(]|[{<*]|\.\.\.", password) is not None)
+
 
 # Each pattern has a plain hint that must be present first, which keeps long histories fast.
 SECRETS = [
-    ("private key", "PRIVATE KEY", re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")),
-    ("AWS access key", "IA", re.compile(r"\b(?:AKIA|ASIA)[A-Z2-7]{16}\b")),
-    ("GitHub token", "_", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})")),
-    ("GitLab token", "glpat-", re.compile(r"\bglpat-[\w-]{20,}")),
-    ("Slack token", "xox", re.compile(r"\bxox[abeoprs]-[A-Za-z0-9-]{20,}")),
-    ("Stripe live key", "k_live_", re.compile(r"\b[rs]k_live_[A-Za-z0-9]{20,}")),
-    ("Anthropic key", "sk-ant-", re.compile(r"\bsk-ant-[\w-]{24,}")),
-    ("OpenAI key", "sk-", re.compile(r"\bsk-(?:proj|svcacct|admin)-[\w-]{24,}")),
-    ("Google API key", "AIza", re.compile(r"\bAIza[\w-]{35}")),
-    ("npm token", "npm_", re.compile(r"\bnpm_[A-Za-z0-9]{36}\b")),
-    ("password in a link", "://", re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s:/@'\"<>{}$]*:(?!password@|pass@|\*+@)[^\s:/@'\"<>{}$]{4,}@", re.I)),
+    # The marker alone is common in code, so some key material has to follow it.
+    ("private key", "PRIVATE KEY", re.compile(
+        r"-{4,5} ?BEGIN (?:[A-Z0-9]{1,20} ){0,6}PRIVATE KEY(?: BLOCK)? ?-{4,5}"
+        r"(?:\\[nr]|[\s\"'+,]){1,40}(?:[A-Za-z][\w-]{1,30}:|[A-Za-z0-9+/=]{20})"), None),
+    ("private key", "PuTTY-User-Key-File-", re.compile(r"PuTTY-User-Key-File-\d+: "), None),
+    ("AWS access key", "A", re.compile(r"\b(?:AKIA|ASIA)[A-Z2-7]{16}\b"), fake_key),
+    ("GitHub token", "_", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})"), None),
+    ("GitLab token", "glpat-", re.compile(r"\bglpat-[\w-]{20,}"), None),
+    ("Slack token", "xox", re.compile(r"\bxox[abeoprs]-[A-Za-z0-9-]{20,}"), None),
+    ("Stripe live key", "k_live_", re.compile(r"\b[rs]k_live_[A-Za-z0-9]{20,}"), None),
+    ("Anthropic key", "sk-ant-", re.compile(r"\bsk-ant-[\w-]{24,}"), None),
+    ("OpenAI key", "sk-", re.compile(r"\bsk-(?:proj|svcacct|admin)-[\w-]{24,}"), None),
+    ("Google API key", "AIza", re.compile(r"\bAIza[\w-]{35}"), None),
+    ("npm token", "npm_", re.compile(r"\bnpm_[A-Za-z0-9]{36}\b"), None),
+    ("password in a link", "://", re.compile(
+        r"\b[a-z][a-z0-9+.-]{0,20}://([^\s:/@'\"<>]{0,100}):([^\s/@'\"<>]{3,200})@", re.I), fake_password),
 ]
 EMAIL = re.compile(r"(?<![/\w.+-])[\w.+-]{1,64}@(?:[\w-]{1,63}\.){1,8}[a-z]{2,24}\b", re.I)
 FAKE_EMAIL = re.compile(r"@(?:[\w-]+\.)*example\.\w+$|\.(?:invalid|test|example|localhost)$|no-?reply|^git@", re.I)
-PHONE = re.compile(r"(?<![\w.-])(?:\+1[ .-]?)?\(?[2-9]\d\d\)?[ .-][2-9]\d\d[ .-]\d{4}(?![\w-])")
-HOME = re.compile(r"(?:/Users/|/home/|\b[A-Z]:\\{1,2}Users\\{1,2})([A-Za-z0-9][\w.-]*)")
+PHONE = re.compile(r"(?<![\w.+-])(?:1[ .-]?)?(?:\([2-9]\d\d\)[ .-]?|[2-9]\d\d[ .-])[2-9]\d\d[ .-]?\d{4}(?![\w-])"
+                   r"|(?<!\w)\+1[ .-]?\(?[2-9]\d\d\)?[ .-]?[2-9]\d\d[ .-]?\d{4}(?![\w-])")
+HOME = re.compile(r"(?:/Users/|/home/|\b[A-Za-z]:[\\/]{1,2}[Uu][Ss][Ee][Rr][Ss][\\/]{1,2})(\w[\w.-]*)")
 FAKE_HOME = {"user", "username", "you", "yourname", "your-name", "me", "name", "example", "runner", "ubuntu",
-             "vscode", "node", "app", "shared", "public", "default", "alice", "bob", "foo", "jane", "john"}
+             "vscode", "node", "app", "shared", "public", "default", "foo"}
 RULES = ("private-file", "secret", "private-word", "big-file", "photo-location", "data-file",
          "email", "phone", "home-path", "outside-link", "identity")
+
+
+def fake_phone(match):
+    return re.sub(r"\D", "", match.group())[-7:-4] == "555"
 
 
 class Problem(Exception):
     """The check could not run."""
 
 
-def run(args, cwd=None):
+def run(args, feed=None, timeout=None):
+    """Run a command. It never sees our own standard input, which may hold git's list of refs."""
+    source = {"input": feed} if feed is not None else {"stdin": subprocess.DEVNULL}
     try:
-        return subprocess.run(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, **source)
     except FileNotFoundError:
         raise Problem(args[0] + " is not installed")
 
 
-def git(*args, ok=False):
-    done = run(["git", "--no-replace-objects", *args])
+def git(*args, ok=False, feed=None):
+    done = run(["git", "--no-replace-objects", *args], feed)
     if done.returncode and not ok:
         raise Problem("git " + args[0] + ": " + done.stderr.decode(errors="replace").strip())
     return b"" if done.returncode else done.stdout
@@ -93,43 +121,95 @@ def push_remote():
 
 
 def hook_tips(lines):
-    """Read git's pre-push lines: local ref, local id, remote ref, remote id."""
-    tips, known = [], []
+    """Read git's pre-push lines: local ref, local id, remote ref, remote id.
+
+    The local ref can be an expression with spaces in it, so split from the right.
+    """
+    tips, known = [], set()
     for line in lines:
-        parts = line.split()
-        if len(parts) != 4:
+        line = line.rstrip(b"\r\n")
+        if not line:
             continue
-        local, there = parts[1], parts[3]
-        if local.strip("0"):
-            tips.append(local)
-        if there.strip("0") and git("cat-file", "-t", there, ok=True):
-            known.append(there)
+        parts = line.rsplit(b" ", 3)
+        if len(parts) != 4 or not all(re.fullmatch(rb"[0-9a-f]{40,64}", parts[n]) for n in (1, 3)):
+            raise Problem("could not understand what git said it is pushing")
+        if parts[1].strip(b"0"):
+            tips.append((parts[1].decode(), text_of(parts[2])))
+        if parts[3].strip(b"0"):
+            known.add(parts[3].decode())
     return tips, known
 
 
+def ask_remote(remote, address=None):
+    """Object ids the remote says it has right now, or None if it did not answer.
+
+    Remote-tracking branches are only a memory. They are wrong after a remote moves, and they
+    describe the fetch address even when pushes go somewhere else.
+    """
+    if not address:
+        address = text_of(git("remote", "get-url", "--push", remote, ok=True)).split("\n")[0] or remote
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    try:
+        done = subprocess.run(["git", "ls-remote", "--", address], stdin=subprocess.DEVNULL, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30)
+    except subprocess.TimeoutExpired:
+        return None
+    if done.returncode:
+        return None
+    return {row.split(b"\t")[0].decode() for row in done.stdout.splitlines() if b"\t" in row}
+
+
+def here(ids):
+    """The ids this repository also has, with the kind of each object."""
+    ids = sorted(ids)
+    out = git("cat-file", "--batch-check=%(objectname) %(objecttype)",
+              feed="".join(i + "\n" for i in ids).encode()) if ids else b""
+    rows = (row.decode().split() for row in out.splitlines())
+    return {row[0]: row[1] for row in rows if len(row) == 2 and row[1] in ("commit", "tag", "tree", "blob")}
+
+
 def commits(revs):
-    """Newest first. Yields (commit id, names and emails, message, [(mode, blob, path)])."""
+    """Newest first. Yields (commit id, [(mode, blob, path)])."""
     # -c lists a merge's own changes only; showRoot covers a user setting that hides first commits.
     out = git("-c", "log.showRoot=true", "-c", "log.showSignature=false", "log", "-z", "-c", "--raw",
-              "--no-abbrev", "--encoding=UTF-8", "--no-renames", "--no-relative", "--no-color", "--no-notes",
-              "--format=%x01%x01%H%x02%an%x02%ae%x02%cn%x02%ce%x02%B%x02", *revs, "--")
-    for chunk in re.split(rb"(?:^|\0)\x01\x01(?=[0-9a-f]{40})", out):
-        fields = chunk.split(b"\x02")
-        if len(fields) < 7:
-            continue
-        head, changes = fields[:5], fields[-1]
-        files, parts = [], changes.lstrip(b"\0\n").split(b"\0")
-        i = 0
-        while i + 1 < len(parts):
-            meta = parts[i].strip(b"\n")
-            if not meta.startswith(b":"):
-                i += 1
-                continue
-            parents = len(meta) - len(meta.lstrip(b":"))
-            columns = meta.lstrip(b":").split(b" ")
-            files.append((columns[parents].decode(), columns[2 * parents + 1].decode(), text_of(parts[i + 1])))
-            i += 2
-        yield (head[0].decode(), [text_of(h) for h in head[1:]], text_of(b"\x02".join(fields[5:-1])), files)
+              "--no-abbrev", "--no-renames", "--no-relative", "--no-color", "--no-notes", "--no-decorate",
+              "--encoding=UTF-8", "--format=%H", "--stdin", feed="".join(rev + "\n" for rev in revs).encode())
+    parts, commit, files, i = out.split(b"\0"), None, [], 0
+    while i < len(parts):
+        part = parts[i].strip(b"\n")
+        i += 1
+        if part.startswith(b":"):
+            # The next part is always the file name, whatever characters it contains.
+            parents = len(part) - len(part.lstrip(b":"))
+            columns = part.lstrip(b":").split(b" ")
+            files.append((columns[parents].decode(), columns[2 * parents + 1].decode(), text_of(parts[i])))
+            i += 1
+        elif part:
+            if commit:
+                yield commit, files
+            commit, files = part.decode(), []
+    if commit:
+        yield commit, files
+
+
+PERSON = re.compile(r"^ ?(?:author|committer|tagger) (.*?) ?<([^>\n]*)>", re.M)
+TRAILER = re.compile(r"^[A-Za-z-]+-by: *(.*?) *<([^>\n]*)>.*$", re.M)
+SIGNATURE = re.compile(r"-----BEGIN (PGP SIGNATURE|SSH SIGNATURE|SIGNED MESSAGE)-----.*?-----END \1-----", re.S)
+
+
+def open_note(raw):
+    """Split a raw commit or tag into (people, everything else as text)."""
+    head, gap, message = raw.partition(b"\n\n")
+    encoding = re.search(rb"^encoding (\S+)$", head, re.M)
+    try:
+        text = raw.decode(encoding.group(1).decode() if encoding else "utf-8")
+    except (LookupError, UnicodeDecodeError):
+        text = raw.decode("latin-1")
+    # A merge of a signed tag keeps a copy of that tag here, so read every header.
+    head, gap, message = text.partition("\n\n")
+    people = PERSON.findall(head)
+    head = re.sub(r"(?m)^ ?(tree|parent|object|type|encoding|author|committer|tagger) .*$", "", head)
+    return people + TRAILER.findall(message), SIGNATURE.sub("", head + gap + message)
 
 
 class Blobs:
@@ -183,12 +263,38 @@ def has_location(data):
     """
     for mark, order in ((b"II*\0", "little"), (b"MM\0*", "big")):
         start = data.find(mark)
-        while start >= 0:
+        for _ in range(200):  # a real photo has a few of these at most
+            if start < 0:
+                break
             if exif_location(data, start, order):
                 return True
             start = data.find(mark, start + 1)
-    # Some editors store the location as XMP text instead.
-    return re.search(rb"exif:GPSLatitude\s*(?:=\s*[\"']|>)\s*\d", data) is not None
+    # Some editors store the location as XMP text instead. All zeros means it was wiped.
+    for text in (data, unpack_png_text(data)):
+        for value in re.findall(rb"\bGPSL(?:at|ong)itude\s{0,9}(?:=\s{0,9}[\"']|>)([^\"'<]{0,60})", text):
+            if re.search(rb"[1-9]", value):
+                return True
+    return False
+
+
+def unpack_png_text(data):
+    """PNG files can hold compressed text."""
+    found, at = [], 8
+    while data[:4] == b"\x89PNG" and at + 8 <= len(data):
+        size, kind = int.from_bytes(data[at:at + 4], "big"), data[at + 4:at + 8]
+        if kind in (b"iTXt", b"zTXt"):
+            _, _, rest = data[at + 8:at + 8 + size].partition(b"\0")
+            if kind == b"iTXt":
+                packed, rest = rest[:1] == b"\1", rest[2:].split(b"\0", 2)[-1]
+            else:
+                packed, rest = True, rest[1:]
+            if packed:
+                try:
+                    found.append(zlib.decompressobj().decompress(rest, BIG))
+                except zlib.error:
+                    pass
+        at += 12 + size
+    return b"\n".join(found)
 
 
 def exif_location(data, start, order):
@@ -197,21 +303,44 @@ def exif_location(data, start, order):
 
     def entries(offset):
         at = start + offset
-        for n in range(number(at, 2) if offset >= 8 else 0):
-            row = at + 2 + 12 * n
-            if row + 12 > len(data):
-                return
+        count = number(at, 2)
+        if offset < 8 or count > 256 or at + 2 + 12 * count > len(data):
+            return
+        for row in range(at + 2, at + 2 + 12 * count, 12):
             yield number(row, 2), number(row + 2, 2), number(row + 4, 4), number(row + 8, 4)
 
-    for tag, kind, count, value in entries(number(start + 4, 4)):
-        if (tag, kind, count) == (0x8825, 4, 1):
-            for tag, kind, count, value in entries(value):
-                # Latitude or longitude: three fractions. All zeros means it was wiped.
-                if tag in (2, 4) and (kind, count) == (5, 3):
-                    parts = data[start + value:start + value + 24]
-                    if len(parts) == 24 and any(parts):
-                        return True
+    pointer = [value for tag, kind, count, value in entries(number(start + 4, 4))
+               if tag == 0x8825 and kind in (4, 13) and count == 1]
+    for tag, kind, count, value in entries(pointer[0]) if pointer else ():
+        # Latitude or longitude: three fractions. All zeros on top means it was wiped.
+        if tag in (2, 4) and kind in (5, 10) and count == 3:
+            if any(number(start + value + 8 * n, 4) for n in range(3)):
+                return True
     return False
+
+
+class Words:
+    """Your own private words, found in most of the ways they are written."""
+
+    def __init__(self, words):
+        # "Project Falcon" also finds project-falcon, project_falcon, ProjectFalcon and a line break between.
+        forms = [r"[\s_.-]{0,20}".join(re.escape(part) for part in re.split(r"[\s_.-]+", word) if part)
+                 for word in sorted(words, key=len, reverse=True)]
+        self.pattern = re.compile("|".join(form for form in forms if form), re.I)
+
+    def find(self, text):
+        for match in self.pattern.finditer(text):
+            a, b = match.span()
+            # Not inside a longer word, but AcmeCorp, acme_2 and Acme2 all count.
+            before = a == 0 or not text[a - 1].isalpha() or text[a - 1].islower() and text[a].isupper()
+            after = b == len(text) or not text[b].isalpha() or text[b - 1].islower() and text[b].isupper()
+            if a < b and before and after:
+                yield match
+
+
+def plain(text):
+    """One spelling for accented letters, which can be stored in two ways."""
+    return unicodedata.normalize("NFC", text)
 
 
 def read_list(path):
@@ -222,20 +351,19 @@ def read_list(path):
 
 
 def load_words():
-    """Your own private words. Kept outside the files git tracks."""
-    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
-    places = [Path(base) / "pushpeek" / "words",
+    """Kept outside the files git tracks."""
+    home = Path(os.path.expanduser("~")) / ".config"
+    places = [home / "pushpeek" / "words",
+              Path(os.environ.get("XDG_CONFIG_HOME") or home) / "pushpeek" / "words",
               Path(text_of(git("rev-parse", "--git-common-dir")).rstrip("\n")) / "pushpeek-words"]
     words = set()
     for place in places:
         if place.is_file():
             for line in read_list(place):
-                if line.strip() and not line.startswith("#"):
-                    words.add(line.strip())
-    if not words:
-        return None
-    longest = sorted(words, key=len, reverse=True)
-    return re.compile(r"(?<!\w)(?:" + "|".join(re.escape(w) for w in longest) + r")(?!\w)", re.I)
+                line = plain(line.strip())
+                if re.search(r"\w", line) and not line.startswith("# "):
+                    words.add(line)
+    return Words(words) if words else None
 
 
 def is_allowed(allowed, rule, path):
@@ -245,8 +373,8 @@ def is_allowed(allowed, rule, path):
 def load_allowed(top):
     """Lines of `rule  path-pattern` in .pushpeek-allow at the top of the repository."""
     allowed = []
-    path = Path(top) / ".pushpeek-allow"
-    if not path.is_file():
+    path = Path(top or ".") / ".pushpeek-allow"
+    if not top or not path.is_file():
         return allowed
     for number, line in enumerate(read_list(path), 1):
         line = line.strip()
@@ -263,18 +391,20 @@ def load_allowed(top):
 def check_text(text, words):
     """Yield (level, rule, line number, reason) for text. Never yields the value."""
     def line(match):
-        return text.count("\n", 0, match.start()) + 1
+        return match.string.count("\n", 0, match.start()) + 1
 
-    for label, hint, pattern in SECRETS:
-        match = pattern.search(text) if hint in text else None
-        if match:
-            yield STOP, "secret", line(match), "looks like a real " + label
-    match = words.search(text) if words else None
+    for label, hint, pattern, is_fake in SECRETS:
+        if hint in text:
+            for match in pattern.finditer(text):
+                if not (is_fake and is_fake(match)):
+                    yield STOP, "secret", line(match), "looks like a real " + label
+                    break
+    match = next(words.find(plain(text)), None) if words else None
     if match:
         yield STOP, "private-word", line(match), "contains one of your private words"
     for rule, label, hint, pattern, is_fake in (
             ("email", "email address", "@", EMAIL, lambda m: FAKE_EMAIL.search(m.group())),
-            ("phone", "phone number", "", PHONE, lambda m: re.search(r"\b555\b", m.group())),
+            ("phone", "phone number", "", PHONE, fake_phone),
             ("home-path", "home folder path with a user name", "", HOME, lambda m: m.group(1).lower() in FAKE_HOME)):
         hits = [m for m in pattern.finditer(text) if not is_fake(m)] if hint in text else []
         if hits:
@@ -282,31 +412,70 @@ def check_text(text, words):
             yield LOOK, rule, line(hits[0]), label + more
 
 
+def decode(data):
+    """File contents as text, or None for a binary file."""
+    for mark, encoding in ((b"\xff\xfe\0\0", "utf-32"), (b"\0\0\xfe\xff", "utf-32"),
+                           (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16")):
+        if data.startswith(mark):
+            return data.decode(encoding, "replace")
+    start = data[:8000]
+    if b"\0" in start:
+        # Western text in UTF-16 or UTF-32 has its zero bytes in a regular pattern.
+        lanes = [start[n::4].count(0) * 4 / len(start) for n in range(4)]
+        for encoding, want in (("utf-16-le", (0, 1, 0, 1)), ("utf-16-be", (1, 0, 1, 0)),
+                               ("utf-32-le", (0, 1, 1, 1)), ("utf-32-be", (1, 1, 1, 0))):
+            if all(lane > 0.7 if zero else lane < 0.1 for lane, zero in zip(lanes, want)):
+                return data.decode(encoding, "replace")
+        return None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("latin-1")
+
+
+def is_harmless(path, data):
+    """Some files share an ending with private ones."""
+    if re.search(r"\.key$", path, re.I) and data[:2] == b"PK":
+        return True  # a Keynote presentation, which is reported as a document
+    return (re.search(r"\.(pem|key)$", path, re.I) is not None and b"PRIVATE KEY" not in data
+            and re.search(rb"-----BEGIN (?:TRUSTED )?(?:CERTIFICATE|PUBLIC KEY|RSA PUBLIC KEY)", data) is not None)
+
+
+def check_name(name, words, what):
+    for level, rule, _, reason in check_text(name, words):
+        if rule != "home-path":
+            yield level, rule, 0, what + " " + re.sub("^looks", "has what looks",
+                                                      re.sub("^(email|phone)", r"contains: \1", reason))
+
+
 def check_file(mode, blob, path, blobs, words, big_ok):
-    if words and words.search(path):
-        yield STOP, "private-word", 0, "file name contains one of your private words"
-    if PRIVATE_FILE.search(path) and not SAFE_FILE.search(path):
-        yield STOP, "private-file", 0, "this kind of file usually holds keys or personal data"
+    yield from check_name(path, words, "file name")
+    private = PRIVATE_FILE.search(path) and not SAFE_FILE.search(path)
     size = blobs.size(blob)
     if size > BIG and not big_ok:
+        if private:
+            yield STOP, "private-file", 0, "this kind of file usually holds keys or personal data"
         yield STOP, "big-file", 0, "%d MB, not searched; big files stay in history forever" % (size // 1048576)
         return
-    if DATA_FILE.search(path):
-        yield LOOK, "data-file", 0, "document or data export, open it and check"
     data = blobs.read(blob)
     if mode == "120000":
-        if data.startswith(b"/") or re.match(rb"[A-Za-z]:", data):
+        target = text_of(data)
+        goes = posixpath.normpath(posixpath.join(posixpath.dirname(path), target.replace("\\", "/")))
+        if goes.startswith(("/", "../")) or goes == ".." or re.match(r"[A-Za-z]:", target):
             yield LOOK, "outside-link", 0, "link to a place outside this repository"
+        yield from check_text(target, words)
         return
+    if private and not is_harmless(path, data):
+        yield STOP, "private-file", 0, "this kind of file usually holds keys or personal data"
+    elif data[:1] == b"\x30" and b"\x02\x01\x00" in data[2:7] and re.search(r"\.(der|key)$", path, re.I):
+        yield STOP, "secret", 0, "looks like a real private key"
+    if DATA_FILE.search(path) or private and data[:2] == b"PK":
+        yield LOOK, "data-file", 0, "document or data export, open it and check"
     if is_photo(data) and has_location(data):
         yield STOP, "photo-location", 0, "photo contains the GPS location where it was taken"
-    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
-        text = data.decode("utf-16", "replace")
-    elif b"\0" in data[:8000]:
-        return
-    else:
-        text = data.decode("utf-8", "replace")
-    yield from check_text(text, words)
+    text = decode(data)
+    if text is not None:
+        yield from check_text(text, words)
 
 
 # ---- Putting it together --------------------------------------------------
@@ -316,126 +485,166 @@ def mask(email):
     return email if not at or FAKE_EMAIL.search(email) else name[:1] + "***@" + host
 
 
-def tip_files(tips):
-    """(blob, path) pairs that are still there at the end of what is being sent."""
-    here = set()
-    for tip in tips:
-        for row in git("ls-tree", "-r", "-z", tip, ok=True).split(b"\0"):
-            meta, tab, path = row.partition(b"\t")
-            if tab:
-                here.add((meta.split()[2].decode(), text_of(path)))
-    return here
+def show(text, words):
+    """Make a name safe to print: no private values and no terminal control codes."""
+    text = plain(text)
+    for _, hint, pattern, _ in SECRETS:
+        text = pattern.sub("***", text) if hint in text else text
+    text = EMAIL.sub(lambda m: mask(m.group()), text)
+    text = PHONE.sub(lambda m: m.group() if fake_phone(m) else "***", text)
+    for match in reversed(list(words.find(text)) if words else []):
+        text = text[:match.start()] + "***" + text[match.end():]
+    return "".join(c if c.isprintable() else c.encode("unicode_escape", "surrogatepass").decode() for c in text)
 
 
-def tag_texts(tips):
-    for tip in tips:
-        # A tag can point at another tag, so follow the chain.
-        while git("cat-file", "-t", tip, ok=True).strip() == b"tag":
-            head, _, message = text_of(git("cat-file", "tag", tip)).partition("\n\n")
-            tagger = re.search(r"^tagger (.*) <(.*)>", head, re.M)
-            yield tip, tagger.groups() if tagger else None, message
-            tip = head.split("\n", 1)[0].split(" ")[1]
+def hide(remote, words):
+    """A remote can be an address with a password in it."""
+    return show(re.sub(r"//[^/]*@", "//***@", remote), words)
 
 
-def inspect(revs, tips, words, allowed):
-    """Return (commit count, file count, identities, findings)."""
-    findings, seen, paths, people, count = {}, set(), set(), {}, 0
-    now = tip_files(tips)
+def tree_files(tree):
+    for row in git("ls-tree", "-r", "-z", tree).split(b"\0"):
+        meta, tab, path = row.partition(b"\t")
+        if tab:
+            mode, _, blob = meta.decode().split()
+            yield mode, blob, text_of(path)
 
-    def add(level, rule, path, where, reason, commit, gone=False):
-        if is_allowed(allowed, rule, path):
+
+class Check:
+    def __init__(self, words, allowed):
+        self.words, self.allowed = words, allowed
+        self.count, self.paths, self.people, self.findings = 0, set(), set(), {}
+        self.seen, self.now, self.blobs = set(), set(), Blobs()
+
+    def add(self, level, rule, path, where, reason, commit="", gone=False):
+        if not is_allowed(self.allowed, rule, path):
+            # Newest first, so the first hit for a file and reason is the most recent one.
+            self.findings.setdefault((level, rule, path, reason.split(" (")[0]), (where, reason, commit, gone))
+
+    def note(self, blob, place):
+        """Read a whole commit or tag, not only its message."""
+        people, text = open_note(self.blobs.read(blob))
+        for name, email in people:
+            self.people.add((name, email))
+            for level, rule, line, reason in check_text(name + "\n" + email, self.words):
+                if level == STOP:
+                    self.add(level, rule, "(commit author)", 0, "name or email " + reason, blob)
+        for level, rule, line, reason in check_text(text, self.words):
+            if level == STOP:
+                self.add(level, rule, place, 0, reason, blob)
+        # Sign-off and co-author lines are listed as people instead.
+        for level, rule, line, reason in check_text(TRAILER.sub("", text), self.words):
+            if level == LOOK:
+                self.add(level, rule, place, 0, reason, blob)
+
+    def file(self, mode, blob, path, commit, gone=False):
+        if mode in ("000000", "160000"):
             return
-        # Newest first, so the first hit for a file and reason is the most recent one.
-        findings.setdefault((level, rule, path, reason.split(" (")[0]), (where, reason, commit, gone))
+        self.paths.add(path)
+        if (blob, path) in self.seen:
+            return
+        self.seen.add((blob, path))
+        for level, rule, line, reason in check_file(mode, blob, path, self.blobs, self.words,
+                                                    is_allowed(self.allowed, "big-file", path)):
+            self.add(level, rule, path, line, reason, commit, gone)
 
-    def add_person(name, email, commit):
-        people.setdefault((name, email), commit)
-        if words and (words.search(name) or words.search(email)):
-            add(STOP, "private-word", "(commit author)", 0, "name or email contains one of your private words", commit)
-
-    blobs = Blobs()
-    try:
-        for commit, who, message, files in commits(revs):
-            count += 1
-            add_person(who[0], who[1], commit)
-            add_person(who[2], who[3], commit)
-            # Sign-off and co-author lines repeat identities on purpose.
-            body = re.sub(r"(?im)^(signed-off|co-authored|reviewed|acked|tested)-by:.*$", "", message)
-            for level, rule, line, reason in check_text(body, words):
-                add(level, rule, "(commit message)", line, reason, commit)
+    def everything(self, tips, known):
+        """tips are (id, ref name). Returns the commits to read, as git log arguments."""
+        starts, kinds = [], here({tip for tip, _ in tips})
+        for tip, name in tips:
+            for level, rule, _, reason in check_name(re.sub("^refs/(heads|tags|remotes)/", "", name), self.words,
+                                                     "branch or tag name"):
+                self.add(level, rule, "(branch or tag name)", 0, reason)
+            kind = kinds.get(tip)
+            while kind == "tag" and tip not in known:
+                # A tag can point at another tag, so follow the chain.
+                self.note(tip, "(tag message)")
+                tip = re.match(rb"object ([0-9a-f]+)", self.blobs.read(tip)).group(1).decode()
+                kind = here([tip]).get(tip)
+            if tip in known:
+                continue
+            if kind == "commit":
+                starts.append(tip)
+                self.now.update((blob, path) for _, blob, path in tree_files(tip))
+            elif kind == "tree":
+                for mode, blob, path in tree_files(tip):
+                    self.file(mode, blob, path, tip)
+            elif kind == "blob":
+                self.file("100644", tip, "(file behind a tag)", tip)
+            else:
+                raise Problem("git could not find " + tip[:10])
+        revs = starts + ["^" + i for i, kind in here(known).items() if kind in ("commit", "tag")] if starts else []
+        for commit, files in commits(revs) if revs else ():
+            self.count += 1
+            self.note(commit, "(commit message)")
             for mode, blob, path in files:
-                if mode in ("000000", "160000"):
-                    continue
-                paths.add(path)
-                if (blob, path) in seen:
-                    continue
-                seen.add((blob, path))
-                for level, rule, line, reason in check_file(mode, blob, path, blobs, words,
-                                                            is_allowed(allowed, "big-file", path)):
-                    add(level, rule, path, line, reason, commit, (blob, path) not in now)
-    finally:
-        blobs.close()
-    for tag, tagger, message in tag_texts(tips):
-        if tagger:
-            add_person(tagger[0], tagger[1], tag)
-        for level, rule, line, reason in check_text(message, words):
-            add(level, rule, "(tag message)", line, reason, tag)
-    return count, len(paths), people, findings
+                self.file(mode, blob, path, commit, (blob, path) not in self.now)
+        return revs
 
 
 def gitleaks(revs):
     """Optional second opinion that knows many more key formats."""
+    if not revs:
+        return False
+    # Edge commits describe the same range in far fewer words.
+    rows = git("rev-list", "--boundary", "--stdin", feed="".join(r + "\n" for r in revs).encode()).decode().split()
+    limits = [r for r in revs if r[0] != "^"] + ["^" + r[1:] for r in rows if r[0] == "-"]
     done = run(["gitleaks", "git", ".", "--redact", "--no-banner", "--log-level=error", "--exit-code=9",
-                "--log-opts=" + " ".join(revs)])
+                "--log-opts=" + " ".join(limits)])
     if done.returncode not in (0, 9):
         raise Problem("gitleaks could not finish: " + done.stderr.decode(errors="replace").strip()[-300:])
     return done.returncode == 9
 
 
-HOOK_HELP = ("Put this line above everything else in the pre-push hook instead:\n"
-             "    pushpeek --hook \"$1\" || exit 1\n"
+HOOK_HELP = ("If pushpeek added it, delete it and run this again. If not, and it is a shell script,\n"
+             "put this line just below its first line:\n"
+             "    pushpeek --hook \"$@\" || exit 1\n"
              "If other commands in that hook read the list of refs, as git lfs does, see the README.")
 
 
-def install_hook():
-    if git("config", "--get", "core.hooksPath", ok=True).strip():
+def install_hook(options):
+    # An empty value counts too: git then looks for hooks in the project folder.
+    if git("config", "--get", "core.hooksPath", ok=True):
         raise Problem("this repository already uses a hook manager (core.hooksPath is set).\n" + HOOK_HELP)
     folder = Path(text_of(git("rev-parse", "--git-path", "hooks")).rstrip("\n"))
     hook, copy = folder / "pre-push", folder / "pushpeek.py"
-    script = "'" + copy.resolve().as_posix().replace("'", "'\\''") + "'"
-    wanted = ("#!/bin/sh\n# Added by pushpeek. Delete this file to remove it.\n"
-              # Run each one first: Windows has a python3 that only opens the app store.
-              "for python in python3 python py; do\n"
-              '  "$python" -c "" >/dev/null 2>&1 && exec "$python" ' + script + ' --hook "$1"\n'
-              "done\n"
-              'echo "pushpeek could not run: Python was not found" >&2\n'
-              "exit 2\n").encode("utf-8", "surrogateescape")
-    if hook.is_symlink() or (hook.exists() and hook.read_bytes() != wanted):
+
+    def script(flags):
+        return ("#!/bin/sh\n# Added by pushpeek. Delete this file to remove it.\n"
+                # Run each one first: Windows has a python3 that only opens the app store.
+                "for python in python3 python py; do\n"
+                '  "$python" -c "" >/dev/null 2>&1 && exec "$python" "$(dirname "$0")/pushpeek.py"%s --hook "$@"\n'
+                "done\n"
+                'echo "pushpeek could not run: Python was not found" >&2\n'
+                "exit 2\n" % "".join(" " + flag for flag in flags)).encode()
+
+    ours = [script(f) for f in ([], ["--strict"], ["--gitleaks"], ["--strict", "--gitleaks"])]
+    if hook.is_symlink() or (hook.exists() and hook.read_bytes() not in ours):
         raise Problem("a pre-push hook already exists, so nothing was changed.\n" + HOOK_HELP)
     folder.mkdir(parents=True, exist_ok=True)
     if Path(__file__).resolve() != copy.resolve():
         shutil.copyfile(__file__, str(copy))
-    hook.write_bytes(wanted)
+    hook.write_bytes(script(options))
     hook.chmod(0o755)
     print("Installed. Every push from this repository is now checked first.")
     print("To remove it, delete " + str(hook))
 
 
-def report(counts, people, findings, extra, target, strict):
-    count, files = counts
+def report(check, extra, target, strict):
+    count, files, findings = check.count, len(check.paths), check.findings
     print("pushpeek: %d commit%s and %d file%s would be sent to %s\n"
           % (count, "" if count == 1 else "s", files, "" if files == 1 else "s", target))
     rows = sorted(findings.items(), key=lambda item: (item[0][0] != STOP, item[0][2], item[1][0]))
     for (level, rule, path, _), (line, reason, commit, gone) in rows:
-        place = path + (":%d" % line if line else "")
+        place = show(path, check.words) + (":%d" % line if line else "")
         print("%s  %s\n      %s [%s]" % (level, place, reason, rule))
         if gone:
             print("      changed or deleted later, but still in history at " + commit[:10])
-        elif path.startswith("("):
+        elif path.startswith("(") and commit:
             print("      in " + commit[:10])
     if extra:
         print("STOP  gitleaks found more\n      run `gitleaks git --redact -v` for the details")
-    shown = sorted({"%s <%s>" % (name, mask(email)) for name, email in people})
+    shown = sorted({"%s <%s>" % (show(name, check.words), show(email, check.words)) for name, email in check.people})
     if shown:
         print("%sNames and emails on these commits:" % ("\n" if rows or extra else ""))
         for person in shown[:10]:
@@ -457,6 +666,11 @@ def report(counts, people, findings, extra, target, strict):
     return 0
 
 
+def refs(*wanted):
+    rows = git("for-each-ref", "--format=%(objectname) %(objecttype) %(refname)", *wanted).splitlines()
+    return [(row.split(b" ", 2)[0].decode(), row.split(b" ", 2)[1], text_of(row.split(b" ", 2)[2])) for row in rows]
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="pushpeek", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -466,7 +680,7 @@ def main(argv=None):
     parser.add_argument("--strict", action="store_true", help="also stop on LOOK items")
     parser.add_argument("--gitleaks", action="store_true", help="also run gitleaks, if you have it installed")
     parser.add_argument("--install-hook", action="store_true", help="check before every push in this repository")
-    parser.add_argument("--hook", metavar="REMOTE", help=argparse.SUPPRESS)
+    parser.add_argument("--hook", nargs="+", metavar="REMOTE", help=argparse.SUPPRESS)
     parser.add_argument("--version", action="version", version="pushpeek " + __version__)
     args = parser.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):
@@ -477,37 +691,51 @@ def main(argv=None):
             os.chdir(args.path)
         except OSError as error:
             raise Problem(str(error))
-        top = text_of(git("rev-parse", "--show-toplevel")).rstrip("\n")
-        os.chdir(top)
-        if args.install_hook:
-            install_hook()
-            return 0
-        known = []
-        if args.hook is not None:
-            tips, known = hook_tips(sys.stdin)
-            remote = args.hook
-        elif args.all:
-            tips = text_of(git("for-each-ref", "--format=%(objectname)", "refs/heads", "refs/tags",
-                               "refs/remotes")).split()
-            tips += text_of(git("rev-parse", "-q", "--verify", "HEAD", ok=True)).split()
-            remote = None
+        # A bare repository has no files of its own, but it can still push.
+        top = text_of(git("rev-parse", "--show-toplevel", ok=True)).rstrip("\n")
+        if top:
+            os.chdir(top)
         else:
-            tips = text_of(git("rev-parse", "-q", "--verify", "HEAD", ok=True)).split()
+            git("rev-parse", "--git-dir")
+        if args.install_hook:
+            install_hook(["--" + name for name in ("strict", "gitleaks") if getattr(args, name)])
+            return 0
+        words, known, remote = load_words(), set(), None
+        if args.hook:
+            tips, known = hook_tips(sys.stdin.buffer)
+            remote = args.hook[0]
+            # If the remote does not answer, check everything rather than trust an old memory of it.
+            known |= (ask_remote(*args.hook[:2]) or set()) if tips else set()
+        elif args.all:
+            if git("rev-parse", "--is-shallow-repository").strip() == b"true":
+                raise Problem("this copy does not have the full history. Run `git fetch --unshallow` first.")
+            tips = [(i, name) for i, _, name in refs() if name != "refs/stash"]
+            tips += [(i, "") for i in text_of(git("rev-parse", "-q", "--verify", "HEAD", ok=True)).split()]
+        else:
+            branch = text_of(git("symbolic-ref", "-q", "HEAD", ok=True)).strip()
+            tips = [(i, branch) for i in text_of(git("rev-parse", "-q", "--verify", "HEAD", ok=True)).split()]
+            if tips and git("config", "--type=bool", "--get", "push.followTags", ok=True).strip() == b"true":
+                tips += [(i, name) for i, kind, name in refs("--merged=HEAD", "refs/tags") if kind == b"tag"]
             remote = args.remote or push_remote()
+            answer = ask_remote(remote) if remote and tips else set()
+            if answer is None:
+                print("Could not reach %s, so this uses what your computer last saw there." % hide(remote, words))
+                moved = git("config", "--get-all", "remote." + remote + ".pushurl", ok=True)
+                answer = set() if moved else {i for i, _, _ in refs("refs/remotes/" + remote + "/")}
+            known = answer
         if not tips:
             print("pushpeek: nothing to send.")
             return 0
-        tips = list(dict.fromkeys(tips))
-        revs = list(tips)
-        if remote:
-            revs += ["--not", "--remotes=" + remote, *known]
-        target = "anyone who can see this repository" if args.all else (remote or "a new remote")
-        count, files, people, findings = inspect(revs, tips, load_words(), load_allowed(top))
-        if not count and not findings:
+        target = "anyone who can see this repository" if args.all else hide(remote, words) if remote else "a new remote"
+        check = Check(words, load_allowed(top))
+        try:
+            revs = check.everything(list(dict.fromkeys(tips)), known)
+        finally:
+            check.blobs.close()
+        if not (check.count or check.paths or check.people or check.findings):
             print("pushpeek: nothing new to send to " + target + ".")
             return 0
-        extra = gitleaks(revs) if args.gitleaks else False
-        return report((count, files), people, findings, extra, target, args.strict)
+        return report(check, gitleaks(revs) if args.gitleaks else False, target, args.strict)
     except Problem as problem:
         print("pushpeek could not run: " + str(problem), file=sys.stderr)
         return 2
