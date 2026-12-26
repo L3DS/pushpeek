@@ -551,6 +551,165 @@ def exif_location(data, start, order, budget):
     return False
 
 
+PDF_LIMIT = 4 * 1024 * 1024  # total decoded stream bytes, including uncompressed streams
+PDF_TOKEN = re.compile(rb"%[^\r\n]*|<<|>>|[<(\[\]]|/?[^\s\x00()<>\[\]/%]+")
+PDF_ESCAPE = re.compile(rb"\\([0-7]{1,3}|\r\n|.)|[()]", re.S)
+PDF_INFO = {b"/Author", b"/Title", b"/Subject", b"/Keywords", b"/Creator", b"/Producer"}
+
+
+def pdf_string(data, start):
+    """Read a hex or balanced literal string. Return its bytes and the next offset."""
+    limit = min(len(data), start + 256 * 1024)
+    if data[start] == ord("<"):
+        end = data.index(b">", start, limit)
+        digits = b"".join(data[start + 1:end].split())
+        raw = bytes.fromhex((digits + b"0" * (len(digits) % 2)).decode("ascii"))
+    else:
+        raw, depth, pos = bytearray(), 1, start + 1
+        escapes = {b"n": b"\n", b"r": b"\r", b"t": b"\t", b"b": b"\b", b"f": b"\f",
+                   b"\r": b"", b"\n": b"", b"\r\n": b""}
+        for match in PDF_ESCAPE.finditer(data, pos, limit):
+            raw.extend(data[pos:match.start()])
+            pos = match.end()
+            value = match[1]
+            if value is None:
+                depth += 1 if match[0] == b"(" else -1
+                if not depth:
+                    end = match.start()
+                    break
+                raw.extend(match[0])
+            elif value[:1] in b"01234567":
+                raw.append(int(value, 8) & 255)
+            else:
+                raw.extend(escapes.get(value, value))
+        else:
+            raise ValueError
+        raw = bytes(raw)
+    return raw, end + 1
+
+
+def pdf_stream(buf, pos, attrs, remaining):
+    """Return decoded bytes (None for unsupported streams) and the offset after endstream."""
+    eol = re.match(rb"[ \t]*(?:\r\n?|\n)", buf[pos:pos + 64])
+    if not eol:
+        raise ValueError
+    pos += eol.end()
+    # A literal string can itself contain "endstream". Prefer a direct length.
+    length = re.search(rb"/Length\s+(\d{1,9})\b(?!\s+\d+\s+R\b)", attrs)
+    if length:
+        end = pos + int(length[1])
+        marker = re.match(rb"(?:\r\n?|\n)?endstream\b", buf[end:end + 12])
+        if not marker:
+            raise ValueError
+        after = end + marker.end()
+    else:
+        end = buf.index(b"endstream", pos)
+        after = end + len(b"endstream")
+    body = buf[pos:end]
+    if re.search(rb"/Subtype\s*/Image\b", attrs):
+        return None, after
+    if re.search(rb"/Filter\b", attrs):
+        if not re.search(rb"/Filter\s*(?:/FlateDecode\b|\[\s*/FlateDecode\s*\])", attrs):
+            return None, after
+        # Stop the whole scan on a failed or over-budget inflate. Even failed
+        # attempts can cost the entire budget and a zero max_length is unlimited.
+        inflater = zlib.decompressobj()
+        body = inflater.decompress(body, remaining + 1)
+        if not inflater.eof or inflater.unused_data.strip():
+            raise ValueError
+    if len(body) > remaining:
+        raise ValueError
+    return body, after
+
+
+def check_pdf(data, words):
+    """Read common PDF strings without rendering pages or following object references."""
+    unchecked = LOOK, "unchecked", 0, "PDF not checked in full, open it and check"
+    if len(data) > BIG or not data.startswith(b"%PDF-"):
+        yield unchecked
+        return
+    texts = []
+    readable = author = False
+    partial = not data.rstrip().endswith(b"%%EOF")
+    remaining, tokens, streams = PDF_LIMIT, 150000, 1024
+
+    def read(buf, inside=False):
+        nonlocal readable, author, partial, remaining, tokens, streams
+        pos = header = 0
+        previous, parts = b"", []
+        while True:
+            match = PDF_TOKEN.search(buf, pos)
+            if not match:
+                return
+            tokens -= 1
+            if tokens < 0:
+                raise ValueError
+            token, pos = match[0], match.end()
+            if token.startswith(b"%"):
+                continue
+            if token == b"/Encrypt":
+                partial = True
+                return
+            if token == b"obj":
+                header = pos
+            elif token == b"stream" and not inside:
+                streams -= 1
+                if streams < 0:
+                    raise ValueError
+                attrs = buf[header:match.start()]
+                body, pos = pdf_stream(buf, pos, attrs, remaining)
+                header = pos
+                if body is None:
+                    partial = True
+                    continue
+                remaining -= len(body)
+                try:
+                    if re.search(rb"/Type\s*/Metadata\b", attrs):
+                        texts.append(body.decode("utf-8"))
+                    else:
+                        read(body, True)
+                except ValueError:
+                    partial = True
+            elif token in (b"(", b"<"):
+                raw, pos = pdf_string(buf, match.start())
+                if not inside and previous not in PDF_INFO:
+                    previous = token
+                    continue  # binary strings, e.g. trailer IDs
+                versions = decode(raw)
+                value = versions[-1] if versions else ""
+                if not versions or "\ufffd" in value or re.search(r"[\x00-\x08\x0e-\x1f]", value):
+                    partial = True
+                if previous in PDF_INFO:
+                    texts.append(value)
+                    if previous == b"/Author" and (value.strip() or not versions):
+                        author = True
+                else:
+                    parts.append(value)
+            elif token in (b"Tj", b"TJ", b"'", b'"') and inside:
+                # TJ arrays can split even a single word at kerning adjustments.
+                text = "".join(parts)
+                if text.strip():
+                    texts.append(text)
+                    readable = True
+                parts.clear()
+            elif token == b"[" or token == b"ET":
+                parts.clear()
+            elif previous in PDF_INFO and token != b"null":
+                partial = True  # indirect metadata
+            previous = token
+
+    try:
+        read(data)
+    except (ValueError, zlib.error):
+        partial = True
+    if author:
+        yield LOOK, "pdf-author", 0, "PDF contains an author name"
+    for level, rule, _, reason in check_text("\n".join(texts), words):
+        yield level, rule, 0, reason
+    if partial or not readable:
+        yield unchecked
+
+
 class Words:
     """Your own private words, found in most of the ways they are written."""
 
