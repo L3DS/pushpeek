@@ -10,6 +10,7 @@ Exit codes: 0 nothing to stop, 1 stop, 2 the check could not run.
 """
 import argparse
 import fnmatch
+import io
 import os
 import posixpath
 import re
@@ -80,7 +81,8 @@ HOME = re.compile(r"(?:/Users/|/home/|\b[A-Za-z]:[\\/]{1,2}[Uu][Ss][Ee][Rr][Ss][
 FAKE_HOME = {"user", "username", "you", "yourname", "your-name", "me", "name", "example", "runner", "ubuntu",
              "vscode", "node", "app", "shared", "public", "default", "foo"}
 RULES = ("private-file", "secret", "private-word", "big-file", "photo-location", "data-file",
-         "email", "phone", "home-path", "outside-link", "identity")
+         "email", "phone", "home-path", "outside-link", "identity", "unchecked",
+         "pdf-author", "video-location", "video-metadata")
 
 
 def fake_phone(match):
@@ -299,6 +301,41 @@ def open_note(raw):
     # A merge of a signed tag keeps a copy of that tag in the headers, so read those too.
     head, gap, message = text.partition("\n\n")
     return PERSON.findall(head) + TRAILER.findall(message), PERSON.sub("", head) + gap + message
+
+
+class BlobStream:
+    """A single object from cat-file. Never read into the next object."""
+
+    def __init__(self, pipe, size):
+        self.pipe = pipe
+        self.remaining = size
+        self.prefix = pipe.read(min(size, 8192))
+        if len(self.prefix) != min(size, 8192):
+            raise Problem("git returned an incomplete file")
+        self.photo = None
+        self.location = False
+
+    def read(self, size):
+        size = min(size, self.remaining)
+        head, self.prefix = self.prefix[:size], self.prefix[size:]
+        data = head + self.pipe.read(size - len(head))
+        if len(data) != size:
+            raise Problem("git returned an incomplete file")
+        self.remaining -= size
+        # Previous releases checked EXIF and XMP in every ftyp file. Keep
+        # looking across box boundaries, even when skipping media data.
+        if self.photo is not None and not self.location:
+            self.photo.extend(data)
+            if len(self.photo) >= 262144 or not self.remaining:
+                self.location = has_location(self.photo)
+                del self.photo[:-65536]
+        return data
+
+    def finish(self):
+        while self.remaining:
+            self.read(65536)
+        if self.pipe.read(1) != b"\n":
+            raise Problem("git returned an incomplete file")
 
 
 class Blobs:
@@ -791,7 +828,7 @@ def pdf_stream(buf, pos, attrs, remaining):
     return body, after
 
 
-def check_pdf(data, words):
+def check_pdf(data, words, budget=None):
     """Read common PDF strings without rendering pages or following object references."""
     unchecked = LOOK, "unchecked", 0, "PDF not checked in full, open it and check"
     if len(data) > BIG or not data.startswith(b"%PDF-"):
@@ -801,6 +838,8 @@ def check_pdf(data, words):
     readable = author = False
     partial = not data.rstrip().endswith(b"%%EOF")
     remaining, tokens, streams = PDF_LIMIT, 150000, 1024
+    if budget is not None:
+        remaining = min(remaining, budget["bytes"])
 
     def read(buf, inside=False):
         nonlocal readable, author, partial, remaining, tokens, streams
@@ -826,12 +865,20 @@ def check_pdf(data, words):
                 if streams < 0:
                     raise ValueError
                 attrs = buf[header:match.start()]
-                body, pos = pdf_stream(buf, pos, attrs, remaining)
+                try:
+                    body, pos = pdf_stream(buf, pos, attrs, remaining)
+                except (ValueError, zlib.error):
+                    # A damaged compressed stream may already have inflated to the cap.
+                    if budget is not None:
+                        budget["bytes"] -= remaining
+                    raise
                 header = pos
                 if body is None:
                     partial = True
                     continue
                 remaining -= len(body)
+                if budget is not None:
+                    budget["bytes"] -= len(body)
                 try:
                     if re.search(rb"/Type\s*/Metadata\b", attrs):
                         texts.append(body.decode("utf-8"))
@@ -1019,14 +1066,53 @@ def check_name(name, words, what):
 
 def check_file(mode, blob, path, blobs, words, big_ok):
     yield from check_name(path, words, "file name")
-    private = PRIVATE_FILE.search(path) and not SAFE_FILE.search(path)
     size = blobs.size(blob)
-    if size > BIG and not big_ok:
-        if private:
+    over = size > BIG and not big_ok
+    if over:
+        if PRIVATE_FILE.search(path) and not SAFE_FILE.search(path):
             yield STOP, "private-file", 0, "this kind of file usually holds keys or personal data"
-        yield STOP, "big-file", 0, "%d MB, not searched; big files stay in history forever" % (size // 1048576)
+        movie = mode != "120000" and is_video(path, b"")
+        scope = "only video metadata checked" if movie else "not searched"
+        yield STOP, "big-file", 0, "%d MB, %s; big files stay in history forever" % (size // 1048576, scope)
+        if not movie:
+            if is_archive(path, b""):
+                yield LOOK, "unchecked", 0, "could not look inside this large archive"
+            elif path.lower().endswith(".pdf"):
+                yield LOOK, "unchecked", 0, "large PDF not checked"
+            return
+
+    pipe, actual = blobs.ask("--batch", blob)
+    stream = BlobStream(pipe.stdout, actual)
+    try:
+        prefix = stream.prefix
+        movie = mode != "120000" and is_video(path, prefix)
+        # A name alone must not hide a renamed text file, photo or archive.
+        if movie and not over and prefix[4:8] != b"ftyp":
+            movie = not (is_archive(path, prefix) or prefix.startswith(b"%PDF-") or is_photo(prefix)
+                         or decode(prefix))
+        if movie:
+            if not over:
+                yield from file_kind(path, prefix)
+            if is_photo(prefix):
+                stream.photo = bytearray()
+            yield from check_video(stream, actual, words)
+        else:
+            yield from check_payload(mode, path, stream.read(actual), words, None, big_ok, named=True)
+    finally:
+        stream.finish()
+    if stream.location:
+        yield STOP, "photo-location", 0, "video contains photo GPS metadata"
+
+
+def check_payload(mode, path, data, words, budget=None, big_ok=False, named=False):
+    """Use the same checks for a Git file and for each archive member."""
+    if not named:
+        yield from check_name(path, words, "file name")
+    yield from file_kind(path, data, mode)
+    if len(data) > BIG and not big_ok:
+        yield STOP, "big-file", 0, "large archive member, not searched"
+        yield LOOK, "unchecked", 0, "could not look inside this large archive member"
         return
-    data = blobs.read(blob)
     if mode == "120000":
         target = text_of(data)
         goes = posixpath.normpath(posixpath.join(posixpath.dirname(path), target.replace("\\", "/")))
@@ -1034,16 +1120,28 @@ def check_file(mode, blob, path, blobs, words, big_ok):
             yield LOOK, "outside-link", 0, "link to a place outside this repository"
         yield from check_text(target, words)
         return
+    if is_archive(path, data):
+        yield from check_archive(data, words, budget)
+    if path.lower().endswith(".pdf") or data[:1024].lstrip().startswith(b"%PDF-"):
+        yield from check_pdf(data, words, budget)
+    if is_video(path, data):
+        yield from check_video(io.BytesIO(data), len(data), words)
+    if is_photo(data) and has_location(data):
+        yield STOP, "photo-location", 0, "photo contains the GPS location where it was taken"
+    for text in decode(data):
+        yield from check_text(text, words)
+
+
+def file_kind(path, data, mode="100644"):
+    if mode == "120000":
+        return
+    private = PRIVATE_FILE.search(path) and not SAFE_FILE.search(path)
     if private and not is_harmless(path, data):
         yield STOP, "private-file", 0, "this kind of file usually holds keys or personal data"
     elif data[:1] == b"\x30" and (b"\x02\x01\x00" in data[2:7] or b"\x02\x01\x01\x04" in data[2:8]) and re.search(r"\.(der|key)$", path, re.I):
         yield STOP, "secret", 0, "looks like a real private key"
     if DATA_FILE.search(path) or private and data[:2] == b"PK":
         yield LOOK, "data-file", 0, "document or data export, open it and check"
-    if is_photo(data) and has_location(data):
-        yield STOP, "photo-location", 0, "photo contains the GPS location where it was taken"
-    for text in decode(data):
-        yield from check_text(text, words)
 
 
 # ---- Putting it together --------------------------------------------------
