@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Works on Windows. The hook now skips the Windows `python3` shortcut that only opens the app store.
+
 ## 0.1.0 - 2026-12-25
 
 First version.

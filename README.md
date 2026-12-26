@@ -25,6 +25,8 @@ python3 pushpeek/demo.py
 
 The demo builds a throwaway repository full of made-up leaks and checks it. You should see the result in the picture above.
 
+On Windows, type `python` instead of `python3`.
+
 Now run it on your own project:
 
 ```sh
@@ -131,7 +133,7 @@ printf '%s\n' "$refs" | git lfs pre-push "$@"
 - Photo locations are checked in JPEG files only, not HEIC, PNG or video.
 - It checks commits. It does not check uncommitted files, issues, pull requests or wikis.
 - "Already sent" means what your computer last saw on the remote. Run `git fetch` first if you are not sure.
-- It has been run on macOS. The tests also run on Linux in GitHub Actions. Windows has not been tested.
+- On Windows it has only been run by the automated tests, which also cover macOS and Linux.
 
 ## Other good tools
 
