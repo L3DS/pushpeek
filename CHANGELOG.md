@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Added `./check`, which runs what CI runs, and rules for coding agents in `AGENTS.md`.
+
 ## 0.1.1 - 2026-12-25
 
 A separate Claude agent, given only the public repository, tried to get made-up private data past the tool. This release fixes what it proved.
