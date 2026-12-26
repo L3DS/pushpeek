@@ -70,9 +70,9 @@ PRIVATE = {
 }
 
 INTERNATIONAL = [
-    "+44 20 7946 " + "0000", "+44" + "2079460001", "+44 (0)20 7946 " + "0002",
+    "+44 20 7946 " + "0000", "+44" + "2079460001", "+44 (0)20 " + "7946 0002",
     "+49 (30) 0000-" + "0000", "+33 1 99 00 " + "00 00", "+81-3-0000-" + "0000",
-    "+61 2 5550 " + "0000", "+91 " + "0000000000", "+55 (11) 90000-" + "0000",
+    "+61 2 5550 " + "0000", "+91 " + "0000000000", "+55 (11) " + "90000-0000",
     "+27 10 000 " + "0000", "+358 40 000 " + "0000", "+64.9.000." + "0000",
     "+7 900 000 " + "00 00", "+65 " + "60000000", "+971\u00a04\u00a0000\u00a0" + "0000",
 ]
@@ -83,11 +83,47 @@ def hits(text):
 
 
 class Accuracy(unittest.TestCase):
+    def test_harmless(self):
+        for index, text in enumerate(HARMLESS):
+            with self.subTest(index=index):
+                self.assertEqual(hits(text), set())
+
     def test_existing_detections(self):
         for rule, examples in PRIVATE.items():
             for index, text in enumerate(examples):
                 with self.subTest(rule=rule, index=index):
                     self.assertEqual(hits(text), {rule})
+                    self.assertNotIn(text, peek.show(text, WORDS))
+
+    def test_international(self):
+        for index, number in enumerate(INTERNATIONAL):
+            with self.subTest(index=index):
+                self.assertEqual(list(peek.check_text("header\ntel:" + number, None)),
+                                 [(peek.LOOK, "phone", 2, "phone number")])
+                self.assertEqual(peek.show("dir/" + number + ".txt", None), "dir/***.txt")
+
+    def test_mixed(self):
+        header = "\n".join(HARMLESS) + "\n"
+        text = header + "\n".join(INTERNATIONAL + PRIVATE["phone"])
+        self.assertEqual(list(peek.check_text(text, WORDS)),
+                         [(peek.LOOK, "phone", header.count("\n") + 1, "phone number (23 in this file)")])
+        number = INTERNATIONAL[0]
+        self.assertEqual(peek.show(number + ", " + number, None), "***, ***")
+
+    def test_lookalikes_do_not_hide_real_values(self):
+        text = "deploy" + "@forge.notreal:team/widgets.git\n" + PRIVATE["email"][0]
+        self.assertEqual(list(peek.check_text(text, None)), [(peek.LOOK, "email", 2, "email address")])
+        text = "redis://svc:" + "[REDACTED]" + "@db\n" + PRIVATE["secret"][3]
+        self.assertEqual(list(peek.check_text(text, None)),
+                         [(peek.STOP, "secret", 2, "looks like a real password in a link")])
+        self.assertEqual(peek.show(PRIVATE["home-path"][0], None), "/home/***/project")
+
+    def test_signed_numbers(self):
+        for text in ("+210.110." + "100.200", "+2026-12-" + "26 12:00"):
+            self.assertEqual(hits(text), set())
+        for number in ("+34.900.555." + "000", "+41 79 555 " + "00 00", "+44" + "0000000000000"):
+            self.assertEqual(hits(number), {"phone"})
+            self.assertEqual(peek.show(number, None), "***")
 
 
 if __name__ == "__main__":

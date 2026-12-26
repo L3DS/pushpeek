@@ -43,6 +43,8 @@ def fake_key(match):
 
 def fake_password(match):
     user, password = match.group(1).lower(), match.group(2)
+    if password in {"__PASSWORD__", "[REDACTED]", "YOUR_PASSWORD_HERE"}:
+        return True
     return (password.lower() == user or re.search(
         r"^(your[-_]?)?(password|passwd|pass|pwd)$|^(changeme|example)$|[$#%{]\{|[$%]\(|^[{<*]|^\.\.\."
         r"|^\$\w*(pass|pwd|secret|token)\w*$|^\$[a-z_]{0,12}pw$", password, re.I) is not None
@@ -72,10 +74,15 @@ SECRETS = [
 ]
 EMAIL = re.compile(r"(?<!//)(?<![\w.+-])[\w.+-]{1,64}@(?:[\w-]{1,63}\.){1,8}[a-z]{2,24}\b", re.I)
 FAKE_EMAIL = re.compile(r"@(?:[\w-]+\.)*example\.\w+$|\.(?:invalid|test|example|localhost)$|no-?reply|^git@"
+                        r"|@[1-9]\d?x\.(?:bmp|tiff?|ico)$|@\d+\.\d+\.\d+\.(?:tgz|tar\.gz|(?:min\.)?[cm]?js\.map)$"
                         r"|\.(?:png|jpe?g|gif|webp|avif|svg|[cm]?js|css|html|json)$", re.I)
+GIT_PATH = re.compile(r":[\w.-]+(?:/[\w.-]+)+\.git(?=$|[\s'\"),])")
+# Keep the North American exchange checks. Elsewhere require a literal plus and
+# 9 to 15 digits. Spaces may be nonbreaking, but must never span lines.
 PHONE = re.compile(r"(?<![^\W_])(?<!\d[.-])(?<![.+])"
                    r"(?:(?:1[ .-]?)?\([2-9]\d\d\)[ .-]?[2-9]\d\d[ .-]?\d{4}|(?:1[ .-])?[2-9]\d\d[ .-][2-9]\d\d[ .-]\d{4}"
-                   r"|\+1[ .-]?\(?[2-9]\d\d\)?[ .-]?[2-9]\d\d[ .-]?\d{4})(?![^\W_])(?!-\w)")
+                   r"|\+1[ .-]?\(?[2-9]\d\d\)?[ .-]?[2-9]\d\d[ .-]?\d{4}"
+                   r"|\+[2-9](?:\)?[ .\u00a0\u202f-]?\(?[0-9]){8,14}(?![.-]\d))(?![^\W_])(?!-\w)")
 HOME = re.compile(r"(?:/Users/|/home/|\b[A-Za-z]:[\\/]{1,2}[Uu][Ss][Ee][Rr][Ss][\\/]{1,2})(\w[\w.-]*)")
 FAKE_HOME = {"user", "username", "you", "yourname", "your-name", "me", "name", "example", "runner", "ubuntu",
              "vscode", "node", "app", "shared", "public", "default", "foo"}
@@ -83,8 +90,24 @@ RULES = ("private-file", "secret", "private-word", "big-file", "photo-location",
          "email", "phone", "home-path", "outside-link", "identity")
 
 
+def fake_email(match):
+    # An scp-style Git remote has a repository path immediately after the host.
+    return FAKE_EMAIL.search(match.group()) or GIT_PATH.match(match.string, match.end())
+
+
 def fake_phone(match):
-    return re.sub(r"\D", "", match.group())[-7:-4] == "555"
+    number = match.group()
+    if number.startswith("+") and not number.startswith("+1"):
+        # A plus also introduces added lines and hunk offsets in a diff.
+        if re.fullmatch(r"\+\d{1,3}(?:\.\d{1,3}){3}", number):
+            return all(int(part) <= 255 for part in number[1:].split("."))
+        before = match.string[max(0, match.start() - 48):match.start()]
+        return (re.match(r"\+20\d\d-(?:0[1-9]|1[012])-(?:0[1-9]|[12]\d|3[01]) ", number) is not None
+                or re.search(r"@@ -\d+(?:,\d+)? $", before) is not None)
+    after = match.string[match.end():match.end() + 2]
+    if re.fullmatch(r"\d{3}\.\d{3}\.\d{4}", number) and re.match(r"\.\d", after):
+        return True  # first three parts of a longer version number
+    return re.sub(r"\D", "", number)[-7:-4] == "555"
 
 
 class Problem(Exception):
@@ -499,13 +522,16 @@ def check_text(text, words):
         yield STOP, "private-word", spelled.count("\n", 0, start) + 1, "contains one of your private words"
         break
     for rule, label, hint, pattern, is_fake in (
-            ("email", "email address", "@", EMAIL, lambda m: FAKE_EMAIL.search(m.group())),
+            ("email", "email address", "@", EMAIL, fake_email),
             ("phone", "phone number", "", PHONE, fake_phone),
             ("home-path", "home folder path with a user name", "", HOME, lambda m: m.group(1).lower() in FAKE_HOME)):
-        hits = [m for m in pattern.finditer(text) if not is_fake(m)] if hint in text else []
-        if hits:
-            more = " (%d in this file)" % len(hits) if len(hits) > 1 else ""
-            yield LOOK, rule, line(hits[0]), label + more
+        if hint in text:
+            hits = (m for m in pattern.finditer(text) if not is_fake(m))
+            first = next(hits, None)
+            if first:
+                count = 1 + sum(1 for _ in hits)
+                more = " (%d in this file)" % count if count > 1 else ""
+                yield LOOK, rule, line(first), label + more
 
 
 def decode(data):
@@ -590,6 +616,7 @@ def show(text, words):
         text = pattern.sub("***", text) if hint in text else text
     text = EMAIL.sub(lambda m: mask(m.group()), text)
     text = PHONE.sub(lambda m: m.group() if fake_phone(m) else "***", text)
+    text = HOME.sub(lambda m: m.group() if m[1].lower() in FAKE_HOME else m.group()[:-len(m[1])] + "***", text)
     for _ in range(len(text) if words else 0):
         spot = next(words.find(text), None)
         if not spot:
