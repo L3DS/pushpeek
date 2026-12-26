@@ -45,8 +45,8 @@ def fake_password(match):
     user, password = match.group(1).lower(), match.group(2)
     return (password.lower() == user or re.search(
         r"^(your[-_]?)?(password|passwd|pass|pwd)$|^(changeme|example)$|[$#%{]\{|[$%]\(|^[{<*]|^\.\.\."
-        r"|^\$\w*(pass|pwd|pw|secret|token)\w*$", password, re.I) is not None
-            or re.search(r"^\$[A-Z][A-Z0-9_]*$|^%[A-Z_]+%$|^%[sdv]", password) is not None)
+        r"|^\$\w*(pass|pwd|secret|token)\w*$|^\$[a-z_]{0,12}pw$", password, re.I) is not None
+            or re.search(r"^\$[A-Z][A-Z0-9_]*$|^%[A-Z_]+%$|^%[sdv]([^0-9a-fA-F]|$)", password) is not None)
 
 
 # Each pattern has a plain hint that must be present first, which keeps long histories fast.
@@ -54,7 +54,8 @@ SECRETS = [
     # The marker alone is common in code, so some key material has to follow it.
     ("private key", "PRIVATE KEY", re.compile(
         r"-{4,5} ?BEGIN (?:[A-Z0-9]{1,20} ){0,6}PRIVATE KEY(?: BLOCK)? ?-{4,5}"
-        r"(?:(?!-{4,5} ?END)[\s\S]){0,120}?(?:\b(?:Proc-Type|DEK-Info|Comment|Version|Subject):|[A-Za-z0-9+/=]{40})"),
+        r"(?:[\s\\nr>#*/]{1,10}(?:Proc-Type|DEK-Info|Comment|Version|Subject):|(?:(?!-{4,5} ?END)[\s\S]){0,120}?"
+        r"(?=[A-Z0-9+/]{0,39}[a-z])(?=[a-z0-9+/]{0,39}[A-Z])[A-Za-z0-9+/]{40})"),
      None),
     ("private key", "PuTTY-User-Key-File-", re.compile(r"PuTTY-User-Key-File-\d+: "), None),
     ("AWS access key", "A", re.compile(r"(?<![^\W_])(?:AKIA|ASIA)[A-Z2-7]{16}(?![^\W_])"), fake_key),
@@ -70,7 +71,8 @@ SECRETS = [
         r"\b[a-z][a-z0-9+.-]{0,20}://([^\s:/@'\"<>]{0,100}):([^\s/@'\"<>]{3,200})@", re.I), fake_password),
 ]
 EMAIL = re.compile(r"(?<!//)(?<![\w.+-])[\w.+-]{1,64}@(?:[\w-]{1,63}\.){1,8}[a-z]{2,24}\b", re.I)
-FAKE_EMAIL = re.compile(r"@(?:[\w-]+\.)*example\.\w+$|\.(?:invalid|test|example|localhost)$|no-?reply|^git@", re.I)
+FAKE_EMAIL = re.compile(r"@(?:[\w-]+\.)*example\.\w+$|\.(?:invalid|test|example|localhost)$|no-?reply|^git@"
+                        r"|\.(?:png|jpe?g|gif|webp|avif|svg|[cm]?js|css|html|json)$", re.I)
 PHONE = re.compile(r"(?<![^\W_])(?<!\d[.-])(?<![.+])"
                    r"(?:(?:1[ .-]?)?\([2-9]\d\d\)[ .-]?[2-9]\d\d[ .-]?\d{4}|(?:1[ .-])?[2-9]\d\d[ .-][2-9]\d\d[ .-]\d{4}"
                    r"|\+1[ .-]?\(?[2-9]\d\d\)?[ .-]?[2-9]\d\d[ .-]?\d{4})(?![^\W_])(?!-\w)")
@@ -180,16 +182,31 @@ def here(ids):
     return {row[0]: row[1] for row in rows if len(row) == 2 and row[1] in ("commit", "tag", "tree", "blob")}
 
 
-def shared_history(remote, address, answer, tips, have):
+def starts(tips):
+    """The commits that these ids lead to."""
+    found = (git("rev-parse", "-q", "--verify", tip + "^{commit}", ok=True).decode().strip() for tip in tips)
+    return [commit for commit in found if commit]
+
+
+def meeting_points(heads, others, env=None):
+    """Where the history of each head joins the history of the others."""
+    found = set()
+    for head in heads if others else ():
+        found.update(git("merge-base", "--all", head, *others, ok=True, env=env).decode().split())
+    return found
+
+
+def shared_history(remote, address, answer, heads, have):
     """Commits that are inside branches the remote has moved forward since the last fetch.
 
     Someone else pushed, so the newest ids there mean nothing here yet. Get them into a temporary
     folder, find where the two histories meet, and leave this repository as it was.
     """
     prefix = "refs/remotes/" + remote + "/"
-    seen = {name[len(prefix):]: i for i, _, name in refs(prefix)}
-    ahead = [name for name in seen if answer.get("refs/heads/" + name) not in (None, *have)]
-    heads = [i for i, kind in here(tips).items() if kind == "commit"]
+    seen = {"refs/heads/" + name[len(prefix):]: i for i, _, name in refs(prefix)}
+    # The main branch counts under any name, because it may have been renamed.
+    ahead = [name for name, i in answer.items() if name.startswith("refs/heads/") and i not in have
+             and (name in seen or i == answer.get("HEAD"))]
     if not ahead or not heads:
         return set()
 
@@ -199,7 +216,9 @@ def shared_history(remote, address, answer, tips, have):
 
     if count(have) == count(set(have) | set(seen.values())):
         return set()  # the remote's newer commits would not change the answer
-    found, objects = set(), os.path.abspath(text_of(git("rev-parse", "--git-path", "objects")).rstrip("\n"))
+    objects = os.path.abspath(text_of(git("rev-parse", "--git-path", "objects")).rstrip("\n"))
+    if os.pathsep in objects:
+        objects = '"' + objects.replace("\\", "\\\\").replace('"', '\\"') + '"'
     with tempfile.TemporaryDirectory() as folder:
         older = os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         env = {"GIT_OBJECT_DIRECTORY": folder, "GIT_TERMINAL_PROMPT": "0",
@@ -207,29 +226,27 @@ def shared_history(remote, address, answer, tips, have):
         try:
             done = run(["git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "fetch.writeCommitGraph=false",
                         "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--",
-                        address, *["refs/heads/" + name for name in ahead]], timeout=60, env=env)
+                        address, *ahead], timeout=60, env=env)
         except subprocess.TimeoutExpired:
             return set()
-        if done.returncode:
-            return set()
-        for head in heads:
-            for name in ahead:
-                found.update(git("merge-base", "--all", head, answer["refs/heads/" + name], ok=True,
-                                 env=env).decode().split())
-    return found
+        return set() if done.returncode else meeting_points(heads, [answer[name] for name in ahead], env)
 
 
 def already_there(remote, addresses, tips):
     """Ids that every address already has, or None if one of them did not answer."""
-    known = None
+    known, heads = None, starts(tips)
     for address in addresses:
         answer = ask_remote(address)
         if answer is None:
             return None
         ids = set(answer.values())
-        if len(addresses) == 1:
-            ids |= shared_history(remote, address, answer, tips, set(here(ids)))
-        known = ids if known is None else known & ids
+        ids |= shared_history(remote, address, answer, heads, set(here(ids)))
+        if known is None:
+            known = ids
+        else:
+            # Two places can be at different points, so keep only what both of them have.
+            first = meeting_points(heads, starts(here(known)))
+            known = known & ids | meeting_points(first, starts(here(ids)))
     return known
 
 
@@ -260,6 +277,12 @@ def commits(revs):
 PERSON = re.compile(r"^ ?(?:author|committer|tagger) (.*?) ?<([^>\n]*)> -?\d+ [+-]\d+$", re.M)
 TRAILER = re.compile(r"^[A-Za-z-]+-by: *(.*?) *<([^>\n]*)>.*$", re.M)
 SIGNATURE = re.compile(r"-----BEGIN (PGP SIGNATURE|SSH SIGNATURE|SIGNED MESSAGE)-----.*?-----END \1-----", re.S)
+OBJECT_ID = re.compile(r"^ ?(?:tree|parent|object) [0-9a-f]{40,64}$", re.M)
+
+
+def without_random_letters(text):
+    """Leave out commit ids and signatures, where a short private word can turn up by chance."""
+    return SIGNATURE.sub(lambda m: re.sub(r"(?m)^ ?(\S{40,}|\S*=\S*)$", "", m.group()), OBJECT_ID.sub("", text))
 
 
 def open_note(raw):
@@ -355,7 +378,8 @@ def unpack_png_text(data):
                 packed, rest = True, rest[1:]
             if packed:
                 try:
-                    found.append(zlib.decompressobj().decompress(rest, max(1, BIG - sum(map(len, found)))))
+                    text = zlib.decompressobj().decompress(rest, 1 << 20)
+                    found.extend([text] if b"GPSL" in text else [])
                 except zlib.error:
                     pass
         at += 12 + size
@@ -606,7 +630,7 @@ class Check:
             for level, rule, line, reason in check_text(name + "\n" + email, self.words):
                 if level == STOP:
                     self.add(level, rule, "(commit author)", 0, "name or email " + reason, blob)
-        unsigned = SIGNATURE.sub("", text)  # random letters in a signature can look like a word
+        unsigned = without_random_letters(text)
         for level, rule, line, reason in [*check_text(text, None), *check_text(unsigned, self.words)]:
             if level == STOP:
                 self.add(level, rule, place, 0, reason, blob)
@@ -628,7 +652,7 @@ class Check:
 
     def everything(self, tips, known):
         """tips are (id, ref name). Returns the commits to read, as git log arguments."""
-        starts, kinds = [], here({tip for tip, _ in tips})
+        commits_to_read, kinds = [], here({tip for tip, _ in tips})
         for tip, name in tips:
             for level, rule, _, reason in check_name(re.sub("^refs/(heads|tags|remotes)/", "", name), self.words,
                                                      "branch or tag name"):
@@ -642,7 +666,7 @@ class Check:
             if tip in known:
                 continue
             if kind == "commit":
-                starts.append(tip)
+                commits_to_read.append(tip)
                 self.now.update((blob, path) for _, blob, path in tree_files(tip))
             elif kind == "tree":
                 for mode, blob, path in tree_files(tip):
@@ -651,7 +675,8 @@ class Check:
                 self.file("100644", tip, "(file behind a tag)", tip)
             else:
                 raise Problem("git could not find " + tip[:10])
-        revs = starts + ["^" + i for i, kind in here(known).items() if kind in ("commit", "tag")] if starts else []
+        revs = commits_to_read and commits_to_read + ["^" + i for i, kind in here(known).items()
+                                                      if kind in ("commit", "tag")]
         for commit, files in commits(revs) if revs else ():
             self.count += 1
             self.note(commit, "(commit message)")

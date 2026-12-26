@@ -2,7 +2,8 @@
 
 ## 0.1.1 - 2026-12-25
 
-An independent tester tried to get made-up private data past 0.1.0 and the code after it.
+A separate Claude agent, given only the public repository, tried to get made-up private data past the tool. This release fixes what it proved.
+
 **If you use the 0.1.0 hook, replace it:** delete `.git/hooks/pre-push` and run `pushpeek --install-hook` again. If you added the line to your own hook, change `"$1"` to `"$@"`.
 
 Pushes that skipped the check:

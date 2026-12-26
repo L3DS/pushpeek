@@ -357,6 +357,7 @@ class Reads(Case):
                 "south.jpg": jpeg + b"<x exif:GPSLatitude='-33.86'/>\0", "prefix.jpg": jpeg + b"<x ex:GPSLatitude='3'/>\0",
                 "long.jpg": jpeg + b"<exif:GPSLongitude>12,3E</exif:GPSLongitude>\0",
                 "packed.png": png(b"<x exif:GPSLatitude='12,3N'/>"),
+                "bomb.png": png(b"x" * 7000000) + png(b"<x exif:GPSLatitude='12,3N'/>")[8:],
                 "old.png": png(b"<x exif:GPSLatitude='12,3N'/>", b"zTXt", b"XMP\0\0")}
         self.commit(good)
         out = self.peek(code=1)
@@ -417,6 +418,14 @@ class Reads(Case):
             self.git("update-ref", "refs/heads/main", made.stdout.decode().strip())
             self.assertIn("[secret]", self.peek(code=1))
 
+    def test_short_words_do_not_match_commit_ids(self):
+        (self.repo / ".git" / "pushpeek-words").write_text("".join(a + b + "\n" for a in "abcdef" for b in "abcdef"))
+        for n in range(3):
+            self.commit({"n": str(n)})
+        self.peek(code=0)
+        self.commit({"n": "x"}, "x\n\n-----BEGIN PGP " + "SIGNATURE-----\nfor Ed Smith\n-----END PGP SIGNATURE-----")
+        self.assertIn("[private-word]", self.peek(code=1))
+
     def test_photo_with_many_false_starts(self):
         self.commit({"a.jpg": b"\xff\xd8\xff" + b"II*\0" * 5000 + exif(True)})
         self.assertIn("[photo-location]", self.peek(code=1))
@@ -426,13 +435,18 @@ class Reads(Case):
         self.commit({"ca.pem": cert, "Thumbs.db": "x", ".env.production.example": "A=", "talk.key": b"PK\3\4",
                      ".env.example.md": "A=", "Pose.msg": "float64 x\n",
                      "db.rb": "postgres://#{user}:#{password}@#{h}/d postgres://a:pre-${PW}@h/d postgres://a:your_password@h/d",
+                     "a.css": "url(img/logo@2x.png) unpkg.com/vue@3.global.js", "img/logo@2x.png": "x",
+                     "a.py": "S = '-----BEGIN " + "PRIVATE KEY-----'\n# " + "=" * 60 + "\n",
+                     "b.py": "S = '-----BEGIN " + "PRIVATE KEY-----'\nVersion: 1\n",
                      "ids.txt": "255 8675" "309 and 300-2501" "234"})
         self.assertNotIn("STOP", self.peek(code=0))
 
     def test_more_spellings(self):
         for text, rule in (("postgres://sam:" + "s3cr$tpw" + "@h/x", "[secret]"),
                            ("postgres://sam:" + "%C2%A3secret9" + "@h/x", "[secret]"),
-                           ("postgres://sam:" + "$ecret99word" + "@h/x", "[secret]"), ("key_" + AWS + "_x", "[secret]"),
+                           ("postgres://sam:" + "$ecret99word" + "@h/x", "[secret]"),
+                           ("postgres://sam:" + "%d0%bf%d0%b0" + "@h/x", "[secret]"),
+                           ("postgres://sam:" + "$ecretpw99" + "@h/x", "[secret]"), ("key_" + AWS + "_x", "[secret]"),
                            ("(999)999-" + "0000", "[phone]"), ("+1999999" + "0000", "[phone]"),
                            ("1-999-999-" + "0000", "[phone]"), ("+1(999)999" + "0000", "[phone]"),
                            ("c:\\Users\\" + "patdoe", "[home-path]"), ("C:/USERS/" + "patdoe", "[home-path]"),
@@ -562,6 +576,9 @@ class Hook(Case):
         before = self.git("count-objects", "-v").stdout, self.git("for-each-ref").stdout
         self.assertIn("1 commit and 1 file ", self.peek("--remote", "origin", code=0))
         self.assertEqual(before, (self.git("count-objects", "-v").stdout, self.git("for-each-ref").stdout))
+        self.git("tag", "-a", "v1", "-m", "ok")
+        self.git("push", "-q", "origin", "v1")
+        subprocess.run(["git", "branch", "-m", "main", "trunk"], cwd=str(self.base / "origin"), env=self.env, check=True)
         self.git("push", "-q", "origin", "feature")
         self.commit({".env": "new"})
         self.assertIn(".env", self.refused("origin", "feature"))
@@ -574,6 +591,12 @@ class Hook(Case):
         for name in ("origin", "two"):
             self.git("remote", "set-url", "--add", "--push", "origin", str(self.base / name))
         self.assertIn(".env", self.peek(code=1))
+        self.git("push", "-q", "--no-verify", "origin", "main")
+        self.commit({".env": None})
+        self.git("push", "-q", "--no-verify", str(self.base / "two"), "main")
+        self.commit({"c": "1"})
+        out = self.peek(code=0)  # one address is a commit behind the other
+        self.assertIn("2 commits ", out)
 
     def test_branch_that_follows_a_local_branch(self):
         self.ready()
