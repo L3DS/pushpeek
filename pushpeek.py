@@ -339,6 +339,148 @@ class Blobs:
 
 # ---- What counts as private -----------------------------------------------
 
+ZIP_DEPTH = 3
+ZIP_MEMBERS = 512
+ZIP_BYTES = 16 * 1024 * 1024
+
+
+def is_archive(path, data):
+    return (path.lower().endswith((".zip", ".docx", ".xlsx", ".pptx"))
+            or data.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")))
+
+
+def zip_member(data, info, end):
+    """Read a stored or deflated member. Never trust even a small reported size."""
+    import struct
+    import zipfile
+
+    at = info.header_offset
+    if at < 0 or at + 30 > end:
+        raise ValueError
+    # The 30-byte local header is followed by the name, extra fields, then data.
+    mark, flags, method, name, extra = struct.unpack_from("<4s2xHH16xHH", data, at)
+    start = at + 30 + name + extra
+    if (mark != b"PK\x03\x04" or flags != info.flag_bits or flags & 0x61
+            or method != info.compress_type or start + info.compress_size > end
+            or data[at + 30:at + 30 + name].decode("utf-8" if flags & 0x800 else "cp437") != info.orig_filename):
+        raise ValueError
+    raw = memoryview(data)[start:start + info.compress_size]
+    if method == zipfile.ZIP_DEFLATED:
+        # ZipFile.read can silently truncate output to the size in the directory.
+        stream = zlib.decompressobj(-15)
+        raw = stream.decompress(raw, info.file_size + 1)
+        if not stream.eof or stream.unused_data:
+            raise ValueError
+    elif method != zipfile.ZIP_STORED or len(raw) != info.file_size:
+        raise ValueError
+    if len(raw) != info.file_size or zlib.crc32(raw) != info.CRC:
+        raise ValueError
+    return bytes(raw)
+
+
+def office_text(data):
+    """Join text split by formatting runs, without building a tree or accepting a DTD."""
+    from io import StringIO
+    from xml.parsers import expat
+
+    text = StringIO()
+    depth = 0
+
+    def reject(*args):
+        raise ValueError
+
+    def start(tag, attributes):
+        nonlocal depth
+        depth += 1
+        if depth > 128:
+            raise ValueError
+
+    def separate(tag):
+        nonlocal depth
+        depth -= 1
+        if tag.rpartition(":")[-1] in ("p", "br", "tab", "si", "c", "row"):
+            text.write("\n")
+
+    parser = expat.ParserCreate()
+    parser.StartDoctypeDeclHandler = reject
+    parser.StartElementHandler = start
+    parser.CharacterDataHandler = text.write
+    parser.EndElementHandler = separate
+    try:
+        parser.Parse(data, True)
+    except (expat.ExpatError, LookupError) as error:
+        raise ValueError from error
+    return text.getvalue()
+
+
+def check_archive(data, words, budget=None):
+    """Scan members in memory. All nested archives spend the same allowance."""
+    import io
+    import struct
+    import warnings
+    import zipfile
+
+    limited = LOOK, "unchecked", 0, "could not look inside all of this archive within the scan limits"
+    damaged = LOOK, "unchecked", 0, "could not look inside a damaged, encrypted or unsupported archive"
+    if budget is None:
+        budget = {"depth": 0, "members": ZIP_MEMBERS, "bytes": ZIP_BYTES}
+    # ZipFile builds the whole directory on open. Bound that allocation even if the
+    # directory's own count is wrong. Stored nested ZIPs may also contain this mark.
+    if budget["depth"] >= ZIP_DEPTH or len(data) > ZIP_BYTES or data.count(b"PK\x01\x02") > 2 * ZIP_MEMBERS:
+        yield limited
+        return
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)  # malformed ZIP metadata may include names
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                entries = sorted(archive.infolist(), key=lambda item: item.header_offset)
+                end = archive.start_dir
+    except (zipfile.BadZipFile, OSError, ValueError, NotImplementedError, OverflowError, struct.error, UserWarning):
+        yield damaged
+        return
+
+    budget["depth"] += 1
+    try:
+        for index, info in enumerate(entries):
+            if not budget["members"]:
+                yield limited
+                return
+            budget["members"] -= 1
+            path = info.filename.replace("\\", "/")
+            if not path or "\0" in info.orig_filename:
+                yield damaged
+                continue
+            if info.file_size > budget["bytes"] or info.file_size > BIG:
+                yield from check_name(path, words, "file name")
+                if info.file_size > BIG:
+                    yield STOP, "big-file", 0, "archive contains a large file, not searched"
+                yield limited
+                continue
+            # Charge even failed reads, including CRC errors.
+            budget["bytes"] -= info.file_size
+            boundary = entries[index + 1].header_offset if index + 1 < len(entries) else end
+            try:
+                raw = zip_member(data, info, min(end, boundary))
+            except (ValueError, zlib.error, struct.error):
+                yield from check_name(path, words, "file name")
+                yield damaged
+                continue
+            if path.endswith("/") and not raw:
+                yield from check_name(path, words, "folder name")
+                continue
+            mode = "120000" if info.external_attr >> 28 == 10 else "100644"
+            yield from check_payload(mode, path, raw, words, budget)
+            if re.search(r"(^|/)(word|xl|ppt|docProps)/.*\.xml$", path, re.I):
+                try:
+                    text = office_text(raw)
+                except ValueError:
+                    yield damaged
+                    continue
+                yield from check_text(text, words)
+    finally:
+        budget["depth"] -= 1
+
+
 def is_photo(data):
     return (data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n" or data[4:8] == b"ftyp"
             or data[:4] == b"RIFF" and data[8:12] == b"WEBP" or data[:4] in (b"II*\0", b"MM\0*"))
