@@ -134,10 +134,11 @@ printf '%s\n' "$refs" | git lfs pre-push "$@"
 - It does not read inside zip files, PDFs, Office documents or other binary files. It lists documents so you can open them.
 - Photo locations are not checked in videos, in BigTIFF files, in some older PNG layouts, or in photos that a PDF or zip file contains.
 - It checks commits. It does not check uncommitted files, issues, pull requests or wikis.
-- It asks the remote which commits it already has, so it needs the same access as a push. If someone else pushed first, it downloads their new commits to a temporary folder to compare, then deletes them. If the remote does not answer within 15 seconds, the hook checks everything, and a plain `pushpeek` uses what your computer last saw and tells you so.
+- It asks the remote which commits it already has, so it needs the same access as a push. If someone else pushed first, it downloads their new commits to a temporary folder to compare, then deletes them. If the remote does not answer within 15 seconds, the hook checks everything, so it can stop on old history that was already sent, and a plain `pushpeek` uses what your computer last saw and tells you so.
+- In a plain bare clone (`git clone --bare`), it can stop on old history that was already sent if someone else pushed first. Push from a normal clone instead.
 - `--all` can only read what this copy has. A clone of a single branch does not have the others.
 - A plain `pushpeek` checks the current branch. If you push several branches at once, use the hook or `--all`.
-- On Windows it has only been run by the automated tests, which also cover macOS and Linux.
+- On Windows it has only been run by the automated tests, which also cover macOS and Linux. It has not been tested with the real `git lfs`, or with remotes that ask for a password or passphrase during the check.
 
 ## Other good tools
 
